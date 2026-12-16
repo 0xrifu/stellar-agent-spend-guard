@@ -9,7 +9,7 @@ crate-type = ["lib", "cdylib"]
 doctest = false
 
 [dependencies]
-soroban-sdk = "30"
+soroban-sdk = "=30.0.0"  # exact version the testnet deploy was built with
 
 [profile.release]
 opt-level = "z"

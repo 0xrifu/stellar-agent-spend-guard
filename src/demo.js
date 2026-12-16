@@ -7,11 +7,13 @@ const guard = new SpendGuard({
     allowlist: ['GAPI', 'GDATA'], expiresAt: now + 7 * 86400,
   },
 });
-for (const r of [
-  { agent: 'research', counterparty: 'GAPI', amount: '5000000', nonce: 'api-1' },
-  { agent: 'research', counterparty: 'GUNKNOWN', amount: '5000000', nonce: 'api-2' },
-  { agent: 'research', counterparty: 'GDATA', amount: '35000000', nonce: 'data-1' },
-  { agent: 'research', counterparty: 'GAPI', amount: '5000000', nonce: 'api-1' },
-]) console.log(r.nonce, guard.authorize(r, now));
+const show = (label, r) => console.log(label, guard.authorize(r, now));
+show('small api payment   ', { agent: 'research', counterparty: 'GAPI', amount: '5000000', nonce: 'api-1' });
+show('unknown counterparty', { agent: 'research', counterparty: 'GUNKNOWN', amount: '5000000', nonce: 'api-2' });
+const big = { agent: 'research', counterparty: 'GDATA', amount: '35000000', nonce: 'data-1' };
+show('large, unapproved   ', big);
+guard.approve('research', 'data-1'); // owner approves that exact nonce
+show('large, owner-approved', big);
+show('replay of api-1     ', { agent: 'research', counterparty: 'GAPI', amount: '5000000', nonce: 'api-1' });
 console.log('remaining stroops today:', guard.remainingToday('research', now));
 console.log('audit chain valid:', guard.verifyAudit());

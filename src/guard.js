@@ -24,8 +24,9 @@ function checksum(s) {
 export class SpendGuard {
   constructor(policies = {}) {
     this.policies = new Map();
-    this.spent = new Map(); // `${agent}|${utcDay}` -> bigint
-    this.nonces = new Set(); // `${agent}|${nonce}`
+    this.spent = new Map(); // JSON [agent, utcDay] -> bigint (no separator collisions)
+    this.nonces = new Set(); // JSON [agent, nonce]
+    this.approvals = new Set(); // JSON [agent, nonce], set only via approve()
     this.audit = [];
     for (const [agent, p] of Object.entries(policies)) this.setPolicy(agent, p);
   }
@@ -40,6 +41,11 @@ export class SpendGuard {
       paused: Boolean(p.paused),
     };
     if (policy.dailyCap < 0n || policy.perTxCap < 0n) throw new RangeError('caps must be non-negative');
+    if (policy.approvalThreshold != null && policy.approvalThreshold < 0n)
+      throw new RangeError('approvalThreshold must be non-negative');
+    if (policy.approvalThreshold === 0n) policy.approvalThreshold = null; // 0 = disabled, as on-chain
+    if (policy.expiresAt != null && (!Number.isFinite(policy.expiresAt) || policy.expiresAt < 0))
+      throw new RangeError('expiresAt must be non-negative unix seconds');
     this.policies.set(agent, policy);
     return policy;
   }
@@ -48,6 +54,18 @@ export class SpendGuard {
     const p = this.policies.get(agent);
     if (!p) throw new Error(`unknown agent: ${agent}`);
     p.paused = paused;
+  }
+
+  /**
+   * Owner pre-approves one exact agent nonce, mirroring the contract's
+   * approve(). A payment request can never approve itself: any
+   * `ownerApproved` field on a request is ignored. In-process callers must
+   * authenticate the owner before calling this; on-chain, require_auth does.
+   */
+  approve(agent, nonce) {
+    if (!this.policies.has(agent)) throw new Error(`unknown agent: ${agent}`);
+    if (!nonce || typeof nonce !== 'string') throw new TypeError('nonce must be a non-empty string');
+    this.approvals.add(JSON.stringify([agent, nonce]));
   }
 
   #decide(req, now) {
@@ -60,14 +78,16 @@ export class SpendGuard {
     catch { return { decision: 'DENY', reason: 'INVALID_AMOUNT' }; }
     if (amount <= 0n) return { decision: 'DENY', reason: 'NON_POSITIVE_AMOUNT' };
     if (!req.nonce || typeof req.nonce !== 'string') return { decision: 'DENY', reason: 'MISSING_NONCE' };
-    if (this.nonces.has(`${req.agent}|${req.nonce}`)) return { decision: 'DENY', reason: 'REPLAYED_NONCE' };
+    if (this.nonces.has(JSON.stringify([req.agent, req.nonce]))) return { decision: 'DENY', reason: 'REPLAYED_NONCE' };
+    if (!req.counterparty || typeof req.counterparty !== 'string')
+      return { decision: 'DENY', reason: 'MISSING_COUNTERPARTY' };
     if (p.allowlist.size && !p.allowlist.has(req.counterparty))
       return { decision: 'DENY', reason: 'COUNTERPARTY_NOT_ALLOWED' };
     if (amount > p.perTxCap) return { decision: 'DENY', reason: 'PER_TX_CAP_EXCEEDED' };
     const day = new Date(now * 1000).toISOString().slice(0, 10);
-    const spent = this.spent.get(`${req.agent}|${day}`) ?? 0n;
+    const spent = this.spent.get(JSON.stringify([req.agent, day])) ?? 0n;
     if (spent + amount > p.dailyCap) return { decision: 'DENY', reason: 'DAILY_CAP_EXCEEDED', spent, day };
-    if (p.approvalThreshold != null && amount >= p.approvalThreshold && !req.ownerApproved)
+    if (p.approvalThreshold != null && amount >= p.approvalThreshold && !this.approvals.has(JSON.stringify([req.agent, req.nonce])))
       return { decision: 'REQUIRE_APPROVAL', reason: 'ABOVE_APPROVAL_THRESHOLD', spent, day, amount };
     return { decision: 'ALLOW', reason: 'WITHIN_POLICY', spent, day, amount };
   }
@@ -82,8 +102,8 @@ export class SpendGuard {
   authorize(req, now = Math.floor(Date.now() / 1000)) {
     const r = this.#decide(req, now);
     if (r.decision === 'ALLOW') {
-      this.nonces.add(`${req.agent}|${req.nonce}`);
-      this.spent.set(`${req.agent}|${r.day}`, r.spent + r.amount);
+      this.nonces.add(JSON.stringify([req.agent, req.nonce]));
+      this.spent.set(JSON.stringify([req.agent, r.day]), r.spent + r.amount);
     }
     const prev = this.audit.at(-1)?.checksum ?? '0'.repeat(16);
     const entry = {
@@ -100,7 +120,8 @@ export class SpendGuard {
     const p = this.policies.get(agent);
     if (!p) return null;
     const day = new Date(now * 1000).toISOString().slice(0, 10);
-    return (p.dailyCap - (this.spent.get(`${agent}|${day}`) ?? 0n)).toString();
+    const left = p.dailyCap - (this.spent.get(JSON.stringify([agent, day])) ?? 0n);
+    return (left > 0n ? left : 0n).toString(); // cap lowered mid-day never reports negative
   }
 
   verifyAudit() {

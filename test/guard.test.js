@@ -37,15 +37,17 @@ test('denies unknown agent, bad counterparty, replay, non-positive and float amo
 test('per-transaction and daily caps are hard ceilings, exact cap passes', () => {
   const g = make();
   assert.equal(g.authorize(req({ amount: '40000001' }), NOW).reason, 'PER_TX_CAP_EXCEEDED');
-  assert.equal(g.authorize(req({ amount: '40000000', ownerApproved: true }), NOW).decision, 'ALLOW');
-  assert.equal(g.authorize(req({ nonce: 'n2', amount: '40000000', ownerApproved: true }), NOW).decision, 'ALLOW');
+  g.approve('agent-1', 'n1'); g.approve('agent-1', 'n2');
+  assert.equal(g.authorize(req({ amount: '40000000' }), NOW).decision, 'ALLOW');
+  assert.equal(g.authorize(req({ nonce: 'n2', amount: '40000000' }), NOW).decision, 'ALLOW');
   assert.equal(g.authorize(req({ nonce: 'n3', amount: '20000001' }), NOW).reason, 'DAILY_CAP_EXCEEDED');
   assert.equal(g.authorize(req({ nonce: 'n4', amount: '20000000' }), NOW).decision, 'ALLOW');
 });
 test('large payments need owner approval and do not consume the nonce first', () => {
   const g = make();
   assert.equal(g.authorize(req({ amount: '30000000' }), NOW).decision, 'REQUIRE_APPROVAL');
-  assert.equal(g.authorize(req({ amount: '30000000', ownerApproved: true }), NOW).decision, 'ALLOW');
+  g.approve('agent-1', 'n1');
+  assert.equal(g.authorize(req({ amount: '30000000' }), NOW).decision, 'ALLOW');
 });
 test('pause and expiry stop payments; budget resets next UTC day', () => {
   const g = make();
@@ -63,4 +65,45 @@ test('audit checksum chain detects tampering', () => {
   assert.equal(g.verifyAudit(), true);
   g.audit[0].amount = '1';
   assert.equal(g.verifyAudit(), false);
+});
+
+test('a request cannot approve itself; approval is exact agent+nonce', () => {
+  const g = make();
+  // Caller-supplied flag is ignored, exactly as the contract has no such input.
+  assert.equal(g.authorize(req({ amount: '30000000', ownerApproved: true }), NOW).decision, 'REQUIRE_APPROVAL');
+  g.approve('agent-1', 'other-nonce');
+  assert.equal(g.authorize(req({ amount: '30000000' }), NOW).decision, 'REQUIRE_APPROVAL');
+  g.approve('agent-1', 'n1');
+  assert.equal(g.authorize(req({ amount: '30000000' }), NOW).decision, 'ALLOW');
+  assert.throws(() => g.approve('nobody', 'n1'));
+});
+test('denied requests consume neither nonce nor budget; missing counterparty denied', () => {
+  const g = make();
+  assert.equal(g.authorize(req({ counterparty: 'GEVIL' }), NOW).decision, 'DENY');
+  assert.equal(g.authorize(req({ counterparty: undefined }), NOW).reason, 'MISSING_COUNTERPARTY');
+  assert.equal(g.remainingToday('agent-1', NOW), '100000000');
+  assert.equal(g.authorize(req(), NOW).decision, 'ALLOW'); // same nonce still usable
+});
+test('agent/nonce keys cannot collide through separators', () => {
+  const g = new SpendGuard({
+    'a|b': { dailyCap: '10', perTxCap: '10' },
+    a: { dailyCap: '10', perTxCap: '10' },
+  });
+  assert.equal(g.authorize({ agent: 'a|b', counterparty: 'G', amount: '1', nonce: 'c' }, NOW).decision, 'ALLOW');
+  assert.equal(g.authorize({ agent: 'a', counterparty: 'G', amount: '1', nonce: 'b|c' }, NOW).decision, 'ALLOW');
+});
+test('threshold 0 disables approval (as on-chain); invalid policies rejected', () => {
+  const g = new SpendGuard({ a: { dailyCap: '10', perTxCap: '10', approvalThreshold: '0' } });
+  assert.equal(g.authorize({ agent: 'a', counterparty: 'G', amount: '10', nonce: '1' }, NOW).decision, 'ALLOW');
+  assert.throws(() => new SpendGuard({ a: { dailyCap: '10', perTxCap: '10', approvalThreshold: '-1' } }));
+  assert.throws(() => new SpendGuard({ a: { dailyCap: '10', perTxCap: '10', expiresAt: 'soon' } }));
+  assert.throws(() => new SpendGuard({ a: { dailyCap: 1.5, perTxCap: '10' } }));
+});
+test('lowering the cap mid-day blocks more spend and never reports negative', () => {
+  const g = make();
+  g.authorize(req(), NOW);
+  g.setPolicy('agent-1', { dailyCap: '5000000', perTxCap: '40000000', allowlist: ['GAPI'] });
+  assert.equal(g.remainingToday('agent-1', NOW), '0');
+  assert.equal(g.authorize(req({ nonce: 'n2', amount: '1' }), NOW).reason, 'DAILY_CAP_EXCEEDED');
+  assert.equal(g.authorize(req(), NOW).reason, 'REPLAYED_NONCE'); // nonces survive policy changes
 });
