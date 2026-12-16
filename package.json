@@ -1,0 +1,1 @@
+{"description":"Owner-set spend policies for AI agents paying on Stellar","engines":{"node":">=20"},"name":"stellar-agent-spend-guard","private":true,"scripts":{"demo":"node src/demo.js","test":"node --test"},"type":"module","version":"0.1.0"}
