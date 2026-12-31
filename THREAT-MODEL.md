@@ -11,9 +11,10 @@ One page, honest limits. This is a policy layer, not a wallet and not custody.
   prompt-injected or buggy: it may request payments to wrong counterparties,
   replay nonces, inflate amounts, or claim owner approval it does not have.
 - **Counterparty** is untrusted; allowlist membership is the only trust signal.
-- **Payment client / integrator** must gate signing on `ALLOW`. An agent that
-  can sign without asking the guard is outside what this can enforce — the
-  guard authorizes, it does not pay and never holds funds or keys.
+- **Payment client / integrator** should call `authorize_and_pay`, which
+  checks policy and moves the agent's own SAC balance in one transaction.
+  An agent that can sign a *different* payment without the guard is still
+  outside what this can enforce — the guard never custodies funds or keys.
 
 ## What the guard stops (tested)
 
@@ -34,28 +35,34 @@ One page, honest limits. This is a policy layer, not a wallet and not custody.
 
 ## What it does not stop
 
-- **Bypass by signing elsewhere.** If the agent's key can sign a payment
-  without the guard in the same transaction/flow, policy is advisory.
-  Production integration must make `ALLOW` a precondition of signing.
+- **Bypass by signing elsewhere.** `authorize_and_pay` is atomic for
+  payments routed through it (failed transfer reverts; budget, nonce, and
+  approval are not consumed). But if the agent's key can sign a payment
+  outside the guard, policy is advisory for that payment. Production needs
+  account-level controls (multisig / smart-account policy) so the guard is
+  the only spending path.
 - **Owner-key or integrator compromise**, social engineering of approvals,
   and allowlisting a malicious counterparty.
-- **Asset semantics.** The guard binds the asset identifier/address; it does
-  not verify what a token contract actually does (fees, clawback, freeze).
-- **Price/oracle risk.** Caps are in stroops of the payment asset, not fiat.
+- **Asset semantics.** Per-asset caps deny unregistered assets, and budgets
+  are tracked per asset, but the guard does not verify what a token
+  contract actually does (fees, clawback, freeze).
+- **Price/oracle risk.** Caps are in smallest units of each asset, not fiat;
+  a per-asset cap is only as meaningful as the owner's valuation of it.
+- **Splitting / UTC boundary.** Payments split under the approval threshold
+  are bounded by the daily cap, which resets at UTC midnight (up to 2x
+  across the boundary). Fees are not counted in the budget.
 - **Availability.** Pausing, expiry, or archived storage (see TTL runbook in
   README) can block legitimate payments; that fails closed, by design.
 
 ## Deployment honesty
 
-- **Testnet only.** The recorded contract and 7 transactions in README are
+- **Testnet only.** The recorded contract and transactions in README are
   Stellar testnet evidence; no mainnet deployment, no users, no traction.
-- **Source is ahead of the deployed contract.** Approval binding, single-use
-  approval removal, `revoke_approval`, and TTL extension were added to
-  `contract/src/lib.rs` after the testnet deploy and are covered by contract
-  unit tests, but have **not** been redeployed. The deployed contract binds
-  approval to agent + nonce only.
+- **Deployed source matches this repo** as of the 2026-12-31 redeploy
+  (per-asset policy, atomic `authorize_and_pay`, getters, decision events,
+  TTL extension). Anything changed after that deploy will be labelled.
 - **No x402/MPP integration yet.** This is the policy layer such a client
   would call before signing; no HTTP-402 flow is implemented or claimed.
 - JS core is a pre-flight check with detailed deny reasons; on-chain `DENY`
   is a single code. Local JS state is not a security boundary — enforcement
-  belongs in the contract, in the same transaction as the payment.
+  belongs in the contract, atomically with the payment.

@@ -166,3 +166,40 @@ test('approval mismatch on counterparty and asset; expired approval does not sat
   assert.equal(h.authorize(req({ amount: '30000000' }), NOW + 60).reason, 'APPROVAL_EXPIRED');
   assert.equal(h.remainingToday('agent-1', NOW + 60), '100000000'); // nothing consumed
 });
+
+test('per-asset caps: unregistered asset denied, budgets are separate', () => {
+  const g = new SpendGuard({ a: {
+    dailyCap: '100', perTxCap: '100', allowlist: ['G'],
+    assets: {
+      XLM: { dailyCap: '50', perTxCap: '50' },
+      USDC: { dailyCap: '5', perTxCap: '5', approvalThreshold: '5' },
+    },
+  }});
+  const r = (o) => g.authorize({ agent: 'a', counterparty: 'G', nonce: 'n', ...o }, NOW);
+  assert.equal(r({ amount: '1', asset: 'EURC' }).reason, 'ASSET_NOT_ALLOWED');
+  assert.equal(r({ amount: '6', asset: 'USDC', nonce: 'u1' }).reason, 'PER_TX_CAP_EXCEEDED');
+  assert.equal(r({ amount: '5', asset: 'USDC', nonce: 'u2' }).decision, 'REQUIRE_APPROVAL');
+  assert.equal(r({ amount: '50', asset: 'XLM', nonce: 'x1' }).decision, 'ALLOW');
+  assert.equal(g.remainingToday('a', NOW, 'XLM'), '0');
+  assert.equal(g.remainingToday('a', NOW, 'USDC'), '5'); // XLM spend did not touch USDC budget
+  assert.equal(g.remainingToday('a', NOW, 'EURC'), '0');
+  // Snapshot round-trips per-asset policy and spent.
+  const h = SpendGuard.importState(JSON.parse(JSON.stringify(g.exportState())));
+  assert.equal(h.remainingToday('a', NOW, 'XLM'), '0');
+  assert.equal(h.authorize({ agent: 'a', counterparty: 'G', amount: '1', asset: 'EURC', nonce: 'e1' }, NOW).reason, 'ASSET_NOT_ALLOWED');
+});
+test('snapshot import is strict: negative spent, unbound approval, malformed keys reject', () => {
+  const g = make(); g.authorize(req(), NOW);
+  const neg = JSON.parse(JSON.stringify(g.exportState()));
+  neg.spent[0][1] = '-5';
+  assert.throws(() => SpendGuard.importState(neg), /negative/);
+  const unb = JSON.parse(JSON.stringify(g.exportState()));
+  unb.approvals = [[JSON.stringify(['agent-1', 'n9']), null]];
+  assert.throws(() => SpendGuard.importState(unb), /unbound/);
+  const mal = JSON.parse(JSON.stringify(g.exportState()));
+  mal.nonces = ['not-json'];
+  assert.throws(() => SpendGuard.importState(mal), /snapshot/);
+  const dup = JSON.parse(JSON.stringify(g.exportState()));
+  dup.spent.push(dup.spent[0]);
+  assert.throws(() => SpendGuard.importState(dup), /duplicate/);
+});

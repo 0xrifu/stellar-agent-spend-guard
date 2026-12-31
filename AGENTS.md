@@ -4,7 +4,7 @@
 Requires Node.js 20+. There are no dependencies to install.
 
 ```sh
-npm test              # JS policy-core test suite (18 tests)
+npm test              # JS policy-core test suite (20 tests)
 npm run demo          # allow / deny / require-approval / mismatch / approved / replay
 npm run verify:testnet  # checks every recorded testnet tx on Horizon
 cd contract && cargo test  # Soroban money-path invariant unit tests
@@ -26,11 +26,17 @@ cd contract && cargo test  # Soroban money-path invariant unit tests
   single-use and revocable; mismatch/expiry returns REQUIRE_APPROVAL and
   does not consume the approval.
 - Decision codes match the contract: ALLOW 0, DENY 1, REQUIRE_APPROVAL 2.
-- The guard authorizes; it never custodies funds or holds keys.
+- Per-asset caps when configured: unregistered asset denies, budgets are
+  tracked per asset in JS and contract alike.
+- `authorize_and_pay` is atomic: failed SAC transfer reverts the whole
+  transaction and consumes neither budget, nonce, nor approval.
+- The guard never custodies funds or holds keys.
 
 ## Honest status
 Testnet only; no mainnet deployment, no x402/MPP client integration yet, no
-users or traction claimed. Contract source is ahead of the deployed testnet
-contract (approval binding, TTL extension, revoke_approval not redeployed). The deployed contract ID and transaction hashes
-are in README.md under "Status — honest"; `npm run verify:testnet` checks
-them live. Anything unfinished is labelled as such there.
+users or traction claimed. Contract source was redeployed to testnet
+2026-12-31 (per-asset policy, atomic authorize_and_pay, getters, decision
+events). The deployed contract ID and transaction hashes are in README.md
+under "Status — honest"; `npm run verify:testnet` checks them live,
+decoding function name and decision event. Anything unfinished is labelled
+as such there.

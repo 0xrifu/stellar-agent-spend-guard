@@ -11,7 +11,10 @@ money moves: **is this payment inside the policy the owner actually set?**
 ## What it does
 
 For each agent the owner sets a daily cap, a per-transaction cap, an optional
-counterparty allowlist, an approval threshold, an expiry, and a pause switch.
+counterparty allowlist, an approval threshold, an expiry, and a pause switch —
+optionally **per asset**: when per-asset caps are configured, only those
+assets may be paid, each against its own caps and daily budget, and an
+unregistered asset is denied.
 Every payment request returns exactly one of:
 
 - `ALLOW` — inside policy; the nonce and daily budget are consumed
@@ -45,23 +48,29 @@ Design choices that matter:
 - **Checksum-chained audit log** in the JS core, so a tampered local log is
   detectable. It is a checksum, not a security boundary — enforcement
   belongs on-chain.
-- **No custody, no secrets.** The guard authorizes; it never holds funds or
-  keys.
+- **Atomic payment on-chain.** `authorize_and_pay` checks policy and
+  transfers the agent's own SAC balance in the same transaction; a failed
+  transfer reverts everything, so budget, nonce, and approval are never
+  burned by a payment that did not happen.
+- **Decision events + getters.** Every decision emits a `decision` event
+  (code, paid, amount, counterparty, asset, nonce); `get_policy`,
+  `spent_today`, `get_approval`, and `get_owner` are read-only getters.
+- **No custody, no secrets.** The guard never holds funds or keys.
 
 ## Architecture
 
 ```
 owner ──set_policy / approve(exact payment) / set_paused──┐
                                                     ▼
-agent ──authorize(agent, counterparty, stroops, asset, nonce)──► Spend Guard
+agent ──authorize_and_pay(agent, counterparty, stroops, asset, nonce)──► Spend Guard
                                                     │  paused? expired? replay?
                                                     │  allowlist? per-tx cap?
                                                     │  daily cap (UTC day)?
                                                     │  above approval threshold?
                                                     ▼
                               ALLOW (0) · DENY (1) · REQUIRE_APPROVAL (2)
-                                                    │
-              payment client signs only on ALLOW ◄──┘
+                                                    │ ALLOW only
+                              SAC transfer agent ──► counterparty (same tx)
 ```
 
 Two layers with the same rules:
@@ -74,19 +83,22 @@ Two layers with the same rules:
   the agent's auth. On-chain it returns the numeric decision code only; the
   detailed reasons live in the JS core.
 
-The guard authorizes, it does not pay: an integration must gate signing on
-`ALLOW` (ideally in the same transaction as the payment). An agent that can
-sign without asking the guard is outside what this can enforce.
+`authorize_and_pay` pays atomically for payments routed through it. The
+plain `authorize` oracle form remains for pre-flight checks. An agent whose
+key can sign a payment *outside* the guard is still outside what this can
+enforce — production needs account-level controls so the guard is the only
+spending path (see `THREAT-MODEL.md`).
 
 ## How to run
 
 Requires Node.js 20+. No dependencies, no environment variables, no secrets.
 
 ```sh
-npm test              # 18 tests: caps, replay, allowlist, bound approval +
+npm test              # 20 tests: caps, replay, allowlist, bound approval +
                       # mismatch/expiry negative tests, pause/expiry, audit chain,
                       # key collisions, invalid policies, cap lowering,
-                      # single-use/revocable approval, decision codes, state snapshot
+                      # single-use/revocable approval, decision codes, strict
+                      # state snapshot, per-asset caps
 npm run demo          # allow / deny-unknown / require-approval / approved / replay
 npm run verify:testnet  # live-check every recorded testnet tx on Horizon
 ```
@@ -102,7 +114,9 @@ large, unapproved    { decision: 'REQUIRE_APPROVAL', reason: 'ABOVE_APPROVAL_THR
 approved, wrong counterparty { decision: 'REQUIRE_APPROVAL', reason: 'APPROVAL_MISMATCH', ... }
 large, owner-approved { decision: 'ALLOW', reason: 'WITHIN_POLICY', ... }
 replay of api-1      { decision: 'DENY', reason: 'REPLAYED_NONCE', ... }
-remaining stroops today: 60000000
+unregistered asset   { decision: 'DENY', reason: 'ASSET_NOT_ALLOWED', ... }
+remaining XLM stroops today: 60000000
+remaining USDC units today: 5000000
 audit chain valid: true
 ```
 
@@ -124,56 +138,73 @@ cd contract && stellar contract build
 
 ## Status — honest
 
-- ✅ Policy core (`src/guard.js`) working and tested locally, 18/18
-  (CI on Node 20/22 via `.github/workflows/test.yml`).
-- ✅ Soroban enforcement contract source (`contract/src/lib.rs`) mirroring the
-  same rules, with owner-only policy changes, owner pre-approval bound to the
-  exact payment, and 5 contract unit tests for the money-path invariants
-  (`cd contract && cargo test`, also in CI). **Source is ahead of the deployed testnet
-  contract**: approval binding, single-use approval removal,
-  `revoke_approval`, and TTL extension were added after the deploy below and
-  have not been redeployed.
-- ✅ **Deployed on Stellar testnet** (protocol 30, soroban-sdk 30.0.0, Stellar CLI 30.1.0).
-  Contract: `CCAAEKXCLJSPWKXWZ4UNNBBNG4NB3DN4JDEU2HFNKWENEQ7FSZQK6FIR`
-  - Deploy tx: `47522f53261444d9499779463bf25bf0e588ee96d2f7b736982e765bca2d840a`
-  - Init: `37a1cc4d21d60ca87db049bfc33da18ed1c4050cea7ec6c889382dc03e1f2d45`; set_policy: `3c2c8182065cd7949784e73c66491ad586923bcadae5238cd93b0b26aa0e51de`
-  - authorize ALLOW (0): `b34a807a64652a2c767a243b95841beec24b8a70d419a324118fd122af62192b`
-  - replay DENY (1): `4c4374de6af95e82a091707dae6501deae2264b9cd6d9a489b0cd4d23ecd5c25`
-  - unknown counterparty DENY (1): `96fcc5fc7e398fbd5cbf56af1d1948c77ffe1ad99f817950f1d7d2b002fed101`
-  - large REQUIRE_APPROVAL (2): `51d7febeb30c722a2390106a833a6bda042359db7b28c316255c2eb281b59dc9`
+- ✅ Policy core (`src/guard.js`) working and tested locally, 20/20
+  (CI on Node 20/22 via `.github/workflows/test.yml`), including per-asset
+  caps and strict snapshot import (negative spent / unbound approval /
+  malformed keys rejected).
+- ✅ Soroban contract (`contract/src/lib.rs`) with per-asset policy, atomic
+  `authorize_and_pay` (SAC transfer in the same transaction; failed
+  transfer consumes nothing), getters, `decision` events, TTL extension,
+  and 8 contract unit tests including negative-auth (no owner/agent auth
+  entries → calls fail) and failed-transfer atomicity
+  (`cd contract && cargo test`, also in CI).
+- ✅ **Redeployed on Stellar testnet 2026-12-31** from this source
+  (soroban-sdk 30.0.0). Contract:
+  `CDRJBBWMRAP5QCITL3DZ6R4PH3JZYL2IZBJUZRHUGBCW5DVHQXRDKYKM`
+  (previous contract `CCAAEKXCLJSPWKXWZ4UNNBBNG4NB3DN4JDEU2HFNKWENEQ7FSZQK6FIR`
+  is superseded; its approval binding was agent+nonce only.)
+  Agent `GCMDPY4EJVP7BHDVMUSWYSN5IZM5HV5UFGSKKQUNNSYORC5H4RVMSJD5`,
+  counterparty `GDZLKHNBDGU2OEJPAVJHJTVSE32QF6ZCYZ3XLMNZ3PAT7GQLTTA6B72J`,
+  asset = native XLM SAC `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC`
+  with per-asset caps (daily 10 XLM, per-tx 4 XLM, approval ≥ 3 XLM).
+  - Deploy: `5b7c9818fadfbe85c7c6e3848f54dcf983f3b1f17672d3fcb52d756ebf564933`
+  - Init: `9b59feb6c29ce6f5eac358915233b1ee9ea8baac06766a3e5abcbd3f623cdfd6`; set_policy: `9bd612c5b84392209410ed27642bb34d30128b39f43b7583bbee43e94fee7a30`
+  - authorize_and_pay ALLOW, **paid 0.5 XLM**: `68499d7881d1d2b464b506a96f9e291ee44343f2521d357fd9be0c730b6f8e91`
+  - replay DENY, nothing paid: `ee8e4b824c3c93b3b7df92282f121a874a4aabe2d681b95bc0ba28b16909e12e`
+  - unknown counterparty DENY: `227a972a3494437b1689c1e71b5e3d7390680d0cb514e0000e0f62f003bd289d`
+  - large REQUIRE_APPROVAL, nothing paid: `d1a316bdb98afc0f67996901d47c13bae2d3731fd90cc2d9a677ea8e2343cddd`
+  - approve exact 3.5 XLM: `13ac9d49739bef966e9c8b6d504d80703ef4c5b6c34b8e9fc4a735b9b3c70b34`
+  - authorize_and_pay approved ALLOW, **paid 3.5 XLM**: `520728046d83f9465076dca43b492b3f4dcf2f2b0efc14a5c52eefffec6f5408`
+  - Counterparty balance went 10000 → 10004 XLM (0.5 + 3.5 paid, DENY /
+    REQUIRE_APPROVAL moved nothing); `spent_today(agent, XLM SAC)` simulated
+    read-only returns 40000000 stroops.
 - ❌ No x402/MPP client integration yet; the guard is the policy layer such a
   client would call before signing.
 
 ### Verifying the testnet deployment
 
-Each hash above is a Stellar testnet transaction. Testnet Horizon serves a
-transaction at `https://horizon-testnet.stellar.org/transactions/<hash>`, so
-for example the deploy and the first `authorize` can be checked with no keys
-and no account:
-
 ```sh
-npm run verify:testnet   # all seven recorded transactions, checked live
-# or individually:
-curl -s https://horizon-testnet.stellar.org/transactions/47522f53261444d9499779463bf25bf0e588ee96d2f7b736982e765bca2d840a
-curl -s https://horizon-testnet.stellar.org/transactions/b34a807a64652a2c767a243b95841beec24b8a70d419a324118fd122af62192b
+npm run verify:testnet
 ```
 
-Check `successful` and the ledger in the response; the Soroban return value
-(the decision code) is inside the transaction's result-meta XDR rather than
-a plain Horizon field. The contract has no read-only getter
-functions, so there is no meaningful `--send=no` invoke to run against it —
-the recorded transactions are the on-chain evidence.
+For each recorded transaction this checks Horizon `successful`, decodes the
+invoked function name from the operation parameters, and — while Soroban RPC
+retention lasts (~7 days) — decodes the contract's `decision` event from
+`contractEventsXdr` and asserts code/paid/amount/nonce. After RPC retention
+the event check is printed as expired, never silently passed. Getters can be
+simulated read-only, e.g. with the Stellar CLI:
+
+```sh
+stellar contract invoke --id CDRJBBWMRAP5QCITL3DZ6R4PH3JZYL2IZBJUZRHUGBCW5DVHQXRDKYKM \
+  --network testnet --source-account <any-funded-testnet-account> --send=no -- \
+  spent_today --agent GCMDPY4EJVP7BHDVMUSWYSN5IZM5HV5UFGSKKQUNNSYORC5H4RVMSJD5 \
+  --asset CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+# -> 40000000 on the deploy day (0.5 + 3.5 XLM paid)
+```
 
 ### Demo proof sequence (60–90 seconds, no keys)
 
-1. `npm test` — 18/18, including bound-approval mismatch/expiry negatives.
+1. `npm test` — 20/20, including bound-approval mismatch/expiry negatives
+   and per-asset caps.
 2. `npm run demo` — ALLOW, unknown-counterparty DENY, large
    REQUIRE_APPROVAL, approved-but-wrong-counterparty `APPROVAL_MISMATCH`,
-   exact approved ALLOW, replay DENY, audit chain valid.
-3. `npm run verify:testnet` — the 7 recorded testnet transactions below,
-   checked live on Horizon in order: deploy → init → set_policy →
-   authorize ALLOW (0) → replay DENY (1) → unknown counterparty DENY (1) →
-   large REQUIRE_APPROVAL (2).
+   exact approved ALLOW, replay DENY, unregistered-asset DENY, per-asset
+   remaining budgets, audit chain valid.
+3. `npm run verify:testnet` — the recorded testnet transactions checked
+   live: deploy → init → set_policy → authorize_and_pay ALLOW paid →
+   replay DENY → unknown DENY → large REQUIRE_APPROVAL → approve →
+   authorize_and_pay approved ALLOW paid, with function names and decision
+   events decoded.
 
 ### TTL / storage runbook
 
@@ -182,15 +213,15 @@ every write (policy, spent, nonce, approval) and every authorize-path read
 extends TTL to ~30 days of ledgers (518,400) when under ~7 days (120,960)
 remain, and the instance entry is extended on owner-gated calls — so an
 active agent never silently archives, and an idle agent's entries can be
-restored with `stellar contract restore` before reuse. The deployed testnet
-contract predates this and does not extend TTLs; treat its storage as
-evidence, not a live service.
+restored with `stellar contract restore` before reuse.
 
 ### Known limits
 
-- The **deployed** testnet contract binds approval to agent + nonce only;
-  amount/counterparty/asset/expiry binding is in JS and contract source,
-  unit-tested, not yet redeployed.
+- Atomicity covers payments routed through `authorize_and_pay`; an agent
+  key signing outside the guard bypasses policy (see `THREAT-MODEL.md`).
+- Caps are per-asset smallest units, not fiat; splitting under the approval
+  threshold is bounded only by the daily cap, which resets at UTC midnight.
+  Transaction fees are not counted in the budget.
 - On-chain `DENY` is a single code; detailed reasons are JS-core only.
 - No x402/MPP client integration; see `THREAT-MODEL.md` for what this does
   and does not stop, including signing-bypass by an ungated agent key.

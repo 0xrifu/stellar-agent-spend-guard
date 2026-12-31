@@ -32,7 +32,7 @@ function checksum(s) {
 export class SpendGuard {
   constructor(policies = {}) {
     this.policies = new Map();
-    this.spent = new Map(); // JSON [agent, utcDay] -> bigint (no separator collisions)
+    this.spent = new Map(); // JSON [agent, asset, utcDay] -> bigint (per-asset budget)
     this.nonces = new Set(); // JSON [agent, nonce]
     this.approvals = new Map(); // JSON [agent, nonce] -> bound approval, set only via approve()
     this.audit = [];
@@ -59,6 +59,25 @@ export class SpendGuard {
     if (policy.approvalThreshold === 0n) policy.approvalThreshold = null; // 0 = disabled, as on-chain
     if (policy.expiresAt != null && (!Number.isInteger(policy.expiresAt) || policy.expiresAt < 0))
       throw new RangeError('expiresAt must be non-negative unix seconds');
+    policy.assets = new Map();
+    if (p.assets != null) {
+      if (typeof p.assets !== 'object' || Array.isArray(p.assets))
+        throw new TypeError('assets must be an object mapping asset -> caps');
+      for (const [asset, a] of Object.entries(p.assets)) {
+        requireName(asset, 'asset');
+        if (!a || typeof a !== 'object') throw new TypeError(`asset policy for ${asset} must be an object`);
+        const ap = {
+          dailyCap: toStroops(a.dailyCap, `${asset} dailyCap`),
+          perTxCap: toStroops(a.perTxCap, `${asset} perTxCap`),
+          approvalThreshold: a.approvalThreshold == null ? null : toStroops(a.approvalThreshold, `${asset} approvalThreshold`),
+        };
+        if (ap.dailyCap < 0n || ap.perTxCap < 0n) throw new RangeError('asset caps must be non-negative');
+        if (ap.approvalThreshold != null && ap.approvalThreshold < 0n)
+          throw new RangeError('asset approvalThreshold must be non-negative');
+        if (ap.approvalThreshold === 0n) ap.approvalThreshold = null;
+        policy.assets.set(asset, ap);
+      }
+    }
     this.policies.set(agent, policy);
     return policy;
   }
@@ -121,19 +140,23 @@ export class SpendGuard {
       return { decision: 'DENY', reason: 'INVALID_ASSET' };
     if (p.allowlist.size && !p.allowlist.has(req.counterparty))
       return { decision: 'DENY', reason: 'COUNTERPARTY_NOT_ALLOWED' };
-    if (amount > p.perTxCap) return { decision: 'DENY', reason: 'PER_TX_CAP_EXCEEDED' };
+    const asset = req.asset ?? 'XLM';
+    // Per-asset policy: when assets are configured, an unregistered asset is
+    // denied outright — caps for one asset never authorize another.
+    const caps = p.assets.size ? p.assets.get(asset) : p;
+    if (!caps) return { decision: 'DENY', reason: 'ASSET_NOT_ALLOWED' };
+    if (amount > caps.perTxCap) return { decision: 'DENY', reason: 'PER_TX_CAP_EXCEEDED' };
     const day = new Date(now * 1000).toISOString().slice(0, 10);
-    const spent = this.spent.get(JSON.stringify([req.agent, day])) ?? 0n;
-    if (spent + amount > p.dailyCap) return { decision: 'DENY', reason: 'DAILY_CAP_EXCEEDED', spent, day };
-    if (p.approvalThreshold != null && amount >= p.approvalThreshold) {
+    const spent = this.spent.get(JSON.stringify([req.agent, asset, day])) ?? 0n;
+    if (spent + amount > caps.dailyCap) return { decision: 'DENY', reason: 'DAILY_CAP_EXCEEDED', spent, day, asset };
+    if (caps.approvalThreshold != null && amount >= caps.approvalThreshold) {
       const a = this.approvals.get(JSON.stringify([req.agent, req.nonce]));
-      const asset = req.asset ?? 'XLM';
       if (!a) return { decision: 'REQUIRE_APPROVAL', reason: 'ABOVE_APPROVAL_THRESHOLD', spent, day, amount };
       if (now >= a.expiresAt) return { decision: 'REQUIRE_APPROVAL', reason: 'APPROVAL_EXPIRED', spent, day, amount };
       if (a.amount !== amount.toString() || a.counterparty !== req.counterparty || a.asset !== asset)
         return { decision: 'REQUIRE_APPROVAL', reason: 'APPROVAL_MISMATCH', spent, day, amount };
     }
-    return { decision: 'ALLOW', reason: 'WITHIN_POLICY', spent, day, amount };
+    return { decision: 'ALLOW', reason: 'WITHIN_POLICY', spent, day, amount, asset };
   }
 
   /** Dry run: never mutates spend, nonces, or the audit log. */
@@ -148,7 +171,7 @@ export class SpendGuard {
     if (r.decision === 'ALLOW') {
       this.nonces.add(JSON.stringify([req.agent, req.nonce]));
       this.approvals.delete(JSON.stringify([req.agent, req.nonce])); // approval is single-use
-      this.spent.set(JSON.stringify([req.agent, r.day]), r.spent + r.amount);
+      this.spent.set(JSON.stringify([req.agent, r.asset, r.day]), r.spent + r.amount);
     }
     const prev = this.audit.at(-1)?.checksum ?? '0'.repeat(16);
     const entry = {
@@ -161,11 +184,13 @@ export class SpendGuard {
     return { decision: r.decision, code: DECISION_CODES[r.decision], reason: r.reason, auditChecksum: entry.checksum };
   }
 
-  remainingToday(agent, now = Math.floor(Date.now() / 1000)) {
+  remainingToday(agent, now = Math.floor(Date.now() / 1000), asset = 'XLM') {
     const p = this.policies.get(agent);
     if (!p) return null;
+    const caps = p.assets.size ? p.assets.get(asset) : p;
+    if (!caps) return '0'; // unregistered asset has no budget
     const day = new Date(now * 1000).toISOString().slice(0, 10);
-    const left = p.dailyCap - (this.spent.get(JSON.stringify([agent, day])) ?? 0n);
+    const left = caps.dailyCap - (this.spent.get(JSON.stringify([agent, asset, day])) ?? 0n);
     return (left > 0n ? left : 0n).toString(); // cap lowered mid-day never reports negative
   }
 
@@ -183,6 +208,10 @@ export class SpendGuard {
         dailyCap: p.dailyCap.toString(), perTxCap: p.perTxCap.toString(),
         approvalThreshold: p.approvalThreshold?.toString() ?? null,
         allowlist: [...p.allowlist], expiresAt: p.expiresAt, paused: p.paused,
+        assets: Object.fromEntries([...p.assets].map(([a, c]) => [a, {
+          dailyCap: c.dailyCap.toString(), perTxCap: c.perTxCap.toString(),
+          approvalThreshold: c.approvalThreshold?.toString() ?? null,
+        }])),
       }]),
       spent: [...this.spent].map(([k, v]) => [k, v.toString()]),
       nonces: [...this.nonces],
@@ -191,16 +220,58 @@ export class SpendGuard {
     };
   }
 
-  /** Restore a snapshot from exportState(); rejects a tampered audit chain. */
+  /** Restore a snapshot from exportState(); strict: malformed entries,
+   * negative spent, unbound approvals, or a tampered audit chain reject. */
   static importState(state) {
-    if (!state || state.version !== 1) throw new TypeError('unsupported state snapshot');
+    const bad = (m) => { throw new TypeError(`invalid state snapshot: ${m}`); };
+    if (!state || typeof state !== 'object' || Array.isArray(state) || state.version !== 1)
+      bad('unsupported version');
+    for (const k of ['policies', 'spent', 'nonces', 'approvals', 'audit'])
+      if (!Array.isArray(state[k])) bad(`${k} must be an array`);
+    const pairKey = (k, arity) => {
+      if (typeof k !== 'string') bad('key must be a string');
+      let v; try { v = JSON.parse(k); } catch { bad(`unparseable key ${k}`); }
+      if (!Array.isArray(v) || v.length !== arity || v.some((x) => typeof x !== 'string' || !x))
+        bad(`malformed key ${k}`);
+      return v;
+    };
     const g = new SpendGuard();
-    for (const [agent, p] of state.policies ?? []) g.setPolicy(agent, p);
-    g.spent = new Map((state.spent ?? []).map(([k, v]) => [k, toStroops(v, 'spent')]));
-    g.nonces = new Set(state.nonces ?? []);
-    g.approvals = new Map((state.approvals ?? []).map((e) =>
-      Array.isArray(e) ? e : [e, null])); // legacy unbound approvals never satisfy a threshold
-    g.audit = (state.audit ?? []).map((e) => ({ ...e }));
+    for (const e of state.policies) {
+      if (!Array.isArray(e) || e.length !== 2) bad('policy entry must be [agent, policy]');
+      g.setPolicy(e[0], e[1]); // validates caps, allowlist, assets, expiry
+    }
+    for (const e of state.spent) {
+      if (!Array.isArray(e) || e.length !== 2) bad('spent entry must be [key, amount]');
+      const parts = (() => { try { return JSON.parse(e[0]); } catch { bad('spent key'); } })();
+      // Current keys are [agent, asset, day]; legacy [agent, day] migrates to XLM.
+      const norm = Array.isArray(parts) && parts.length === 2
+        ? [parts[0], 'XLM', parts[1]] : parts;
+      if (!Array.isArray(norm) || norm.length !== 3 || norm.some((x) => typeof x !== 'string' || !x))
+        bad('spent key must be [agent, asset, day]');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(norm[2])) bad('spent day must be YYYY-MM-DD');
+      const v = toStroops(e[1], 'spent');
+      if (v < 0n) bad('spent must not be negative');
+      const key = JSON.stringify(norm);
+      if (g.spent.has(key)) bad('duplicate spent key');
+      g.spent.set(key, v);
+    }
+    for (const k of state.nonces) { pairKey(k, 2); g.nonces.add(k); }
+    if (g.nonces.size !== state.nonces.length) bad('duplicate nonce');
+    for (const e of state.approvals) {
+      if (!Array.isArray(e) || e.length !== 2) bad('approval entry must be [key, binding]');
+      const [agent, nonce] = pairKey(e[0], 2);
+      const a = e[1];
+      if (!a || typeof a !== 'object') bad('unbound approval in snapshot');
+      // Reuse approve() validation; unknown agent rejects too.
+      g.approve(agent, nonce, a);
+    }
+    for (const e of state.audit) {
+      if (!e || typeof e !== 'object' || Array.isArray(e)) bad('audit entry must be an object');
+      if (!Number.isFinite(e.at) || typeof e.decision !== 'string' ||
+          typeof e.reason !== 'string' || typeof e.checksum !== 'string' ||
+          typeof e.prev !== 'string') bad('audit entry fields malformed');
+      g.audit.push({ ...e });
+    }
     if (!g.verifyAudit()) throw new Error('audit chain in snapshot does not verify');
     return g;
   }
