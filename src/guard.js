@@ -4,6 +4,14 @@
 
 export const STROOPS_PER_XLM = 10_000_000n;
 
+// Numeric decision codes shared with the Soroban contract.
+export const DECISION_CODES = Object.freeze({ ALLOW: 0, DENY: 1, REQUIRE_APPROVAL: 2 });
+
+function requireName(v, field) {
+  if (!v || typeof v !== 'string') throw new TypeError(`${field} must be a non-empty string`);
+  return v;
+}
+
 function toStroops(v, field) {
   if (typeof v === 'bigint') return v;
   if (typeof v === 'string' && /^-?\d+$/.test(v)) return BigInt(v);
@@ -26,12 +34,17 @@ export class SpendGuard {
     this.policies = new Map();
     this.spent = new Map(); // JSON [agent, utcDay] -> bigint (no separator collisions)
     this.nonces = new Set(); // JSON [agent, nonce]
-    this.approvals = new Set(); // JSON [agent, nonce], set only via approve()
+    this.approvals = new Map(); // JSON [agent, nonce] -> bound approval, set only via approve()
     this.audit = [];
     for (const [agent, p] of Object.entries(policies)) this.setPolicy(agent, p);
   }
 
   setPolicy(agent, p) {
+    requireName(agent, 'agent');
+    if (!p || typeof p !== 'object') throw new TypeError('policy must be an object');
+    if (p.allowlist != null && !Array.isArray(p.allowlist))
+      throw new TypeError('allowlist must be an array of counterparty strings');
+    for (const c of p.allowlist ?? []) requireName(c, 'allowlist entry');
     const policy = {
       dailyCap: toStroops(p.dailyCap, 'dailyCap'),
       perTxCap: toStroops(p.perTxCap, 'perTxCap'),
@@ -44,31 +57,54 @@ export class SpendGuard {
     if (policy.approvalThreshold != null && policy.approvalThreshold < 0n)
       throw new RangeError('approvalThreshold must be non-negative');
     if (policy.approvalThreshold === 0n) policy.approvalThreshold = null; // 0 = disabled, as on-chain
-    if (policy.expiresAt != null && (!Number.isFinite(policy.expiresAt) || policy.expiresAt < 0))
+    if (policy.expiresAt != null && (!Number.isInteger(policy.expiresAt) || policy.expiresAt < 0))
       throw new RangeError('expiresAt must be non-negative unix seconds');
     this.policies.set(agent, policy);
     return policy;
   }
 
   pause(agent, paused = true) {
+    requireName(agent, 'agent');
     const p = this.policies.get(agent);
     if (!p) throw new Error(`unknown agent: ${agent}`);
     p.paused = paused;
   }
 
   /**
-   * Owner pre-approves one exact agent nonce, mirroring the contract's
-   * approve(). A payment request can never approve itself: any
+   * Owner pre-approves one exact payment: agent + nonce bound to amount,
+   * counterparty, asset and an expiry, mirroring the contract's approve().
+   * An approval for any other amount/counterparty/asset, or after its
+   * expiry, does not satisfy the threshold (REQUIRE_APPROVAL). A payment request can never approve itself: any
    * `ownerApproved` field on a request is ignored. In-process callers must
    * authenticate the owner before calling this; on-chain, require_auth does.
    */
-  approve(agent, nonce) {
+  approve(agent, nonce, binding) {
     if (!this.policies.has(agent)) throw new Error(`unknown agent: ${agent}`);
-    if (!nonce || typeof nonce !== 'string') throw new TypeError('nonce must be a non-empty string');
-    this.approvals.add(JSON.stringify([agent, nonce]));
+    requireName(nonce, 'nonce');
+    if (!binding || typeof binding !== 'object')
+      throw new TypeError('approval must bind amount, counterparty, asset and expiresAt');
+    const amount = toStroops(binding.amount, 'approval amount');
+    if (amount <= 0n) throw new RangeError('approval amount must be positive');
+    requireName(binding.counterparty, 'approval counterparty');
+    const asset = binding.asset ?? 'XLM';
+    requireName(asset, 'approval asset');
+    if (!Number.isInteger(binding.expiresAt) || binding.expiresAt < 0)
+      throw new RangeError('approval expiresAt must be non-negative unix seconds');
+    this.approvals.set(JSON.stringify([agent, nonce]), {
+      amount: amount.toString(), counterparty: binding.counterparty,
+      asset, expiresAt: binding.expiresAt,
+    });
+  }
+
+  /** Owner cancels a pre-approval that has not been used yet. */
+  revokeApproval(agent, nonce) {
+    requireName(agent, 'agent'); requireName(nonce, 'nonce');
+    return this.approvals.delete(JSON.stringify([agent, nonce]));
   }
 
   #decide(req, now) {
+    if (!req || typeof req !== 'object') return { decision: 'DENY', reason: 'INVALID_REQUEST' };
+    if (!Number.isFinite(now) || now < 0) return { decision: 'DENY', reason: 'INVALID_TIME' };
     const p = this.policies.get(req.agent);
     if (!p) return { decision: 'DENY', reason: 'UNKNOWN_AGENT' };
     if (p.paused) return { decision: 'DENY', reason: 'PAUSED' };
@@ -81,21 +117,29 @@ export class SpendGuard {
     if (this.nonces.has(JSON.stringify([req.agent, req.nonce]))) return { decision: 'DENY', reason: 'REPLAYED_NONCE' };
     if (!req.counterparty || typeof req.counterparty !== 'string')
       return { decision: 'DENY', reason: 'MISSING_COUNTERPARTY' };
+    if (req.asset != null && (typeof req.asset !== 'string' || !req.asset))
+      return { decision: 'DENY', reason: 'INVALID_ASSET' };
     if (p.allowlist.size && !p.allowlist.has(req.counterparty))
       return { decision: 'DENY', reason: 'COUNTERPARTY_NOT_ALLOWED' };
     if (amount > p.perTxCap) return { decision: 'DENY', reason: 'PER_TX_CAP_EXCEEDED' };
     const day = new Date(now * 1000).toISOString().slice(0, 10);
     const spent = this.spent.get(JSON.stringify([req.agent, day])) ?? 0n;
     if (spent + amount > p.dailyCap) return { decision: 'DENY', reason: 'DAILY_CAP_EXCEEDED', spent, day };
-    if (p.approvalThreshold != null && amount >= p.approvalThreshold && !this.approvals.has(JSON.stringify([req.agent, req.nonce])))
-      return { decision: 'REQUIRE_APPROVAL', reason: 'ABOVE_APPROVAL_THRESHOLD', spent, day, amount };
+    if (p.approvalThreshold != null && amount >= p.approvalThreshold) {
+      const a = this.approvals.get(JSON.stringify([req.agent, req.nonce]));
+      const asset = req.asset ?? 'XLM';
+      if (!a) return { decision: 'REQUIRE_APPROVAL', reason: 'ABOVE_APPROVAL_THRESHOLD', spent, day, amount };
+      if (now >= a.expiresAt) return { decision: 'REQUIRE_APPROVAL', reason: 'APPROVAL_EXPIRED', spent, day, amount };
+      if (a.amount !== amount.toString() || a.counterparty !== req.counterparty || a.asset !== asset)
+        return { decision: 'REQUIRE_APPROVAL', reason: 'APPROVAL_MISMATCH', spent, day, amount };
+    }
     return { decision: 'ALLOW', reason: 'WITHIN_POLICY', spent, day, amount };
   }
 
   /** Dry run: never mutates spend, nonces, or the audit log. */
   evaluate(req, now = Math.floor(Date.now() / 1000)) {
     const r = this.#decide(req, now);
-    return { decision: r.decision, reason: r.reason };
+    return { decision: r.decision, code: DECISION_CODES[r.decision], reason: r.reason };
   }
 
   /** Authorize: only an ALLOW consumes the nonce and the daily budget. */
@@ -103,17 +147,18 @@ export class SpendGuard {
     const r = this.#decide(req, now);
     if (r.decision === 'ALLOW') {
       this.nonces.add(JSON.stringify([req.agent, req.nonce]));
+      this.approvals.delete(JSON.stringify([req.agent, req.nonce])); // approval is single-use
       this.spent.set(JSON.stringify([req.agent, r.day]), r.spent + r.amount);
     }
     const prev = this.audit.at(-1)?.checksum ?? '0'.repeat(16);
     const entry = {
-      at: now, agent: req.agent, counterparty: req.counterparty ?? null,
-      amount: String(req.amount), nonce: req.nonce ?? null,
+      at: now, agent: req?.agent ?? null, counterparty: req?.counterparty ?? null,
+      amount: String(req?.amount), asset: req?.asset ?? 'XLM', nonce: req?.nonce ?? null,
       decision: r.decision, reason: r.reason, prev,
     };
     entry.checksum = checksum(JSON.stringify(entry));
     this.audit.push(entry);
-    return { decision: r.decision, reason: r.reason, auditChecksum: entry.checksum };
+    return { decision: r.decision, code: DECISION_CODES[r.decision], reason: r.reason, auditChecksum: entry.checksum };
   }
 
   remainingToday(agent, now = Math.floor(Date.now() / 1000)) {
@@ -122,6 +167,42 @@ export class SpendGuard {
     const day = new Date(now * 1000).toISOString().slice(0, 10);
     const left = p.dailyCap - (this.spent.get(JSON.stringify([agent, day])) ?? 0n);
     return (left > 0n ? left : 0n).toString(); // cap lowered mid-day never reports negative
+  }
+
+  /**
+   * Serialize all guard state to a JSON-safe object so an agent process can
+   * restart without forgetting spent budget, used nonces, or approvals.
+   * Bigints become strings. This is local state, not a security boundary:
+   * whoever can rewrite the snapshot can rewrite local policy, which is why
+   * enforcement belongs in the Soroban contract.
+   */
+  exportState() {
+    return {
+      version: 1,
+      policies: [...this.policies].map(([agent, p]) => [agent, {
+        dailyCap: p.dailyCap.toString(), perTxCap: p.perTxCap.toString(),
+        approvalThreshold: p.approvalThreshold?.toString() ?? null,
+        allowlist: [...p.allowlist], expiresAt: p.expiresAt, paused: p.paused,
+      }]),
+      spent: [...this.spent].map(([k, v]) => [k, v.toString()]),
+      nonces: [...this.nonces],
+      approvals: [...this.approvals], // [key, bound approval] pairs
+      audit: this.audit.map((e) => ({ ...e })),
+    };
+  }
+
+  /** Restore a snapshot from exportState(); rejects a tampered audit chain. */
+  static importState(state) {
+    if (!state || state.version !== 1) throw new TypeError('unsupported state snapshot');
+    const g = new SpendGuard();
+    for (const [agent, p] of state.policies ?? []) g.setPolicy(agent, p);
+    g.spent = new Map((state.spent ?? []).map(([k, v]) => [k, toStroops(v, 'spent')]));
+    g.nonces = new Set(state.nonces ?? []);
+    g.approvals = new Map((state.approvals ?? []).map((e) =>
+      Array.isArray(e) ? e : [e, null])); // legacy unbound approvals never satisfy a threshold
+    g.audit = (state.audit ?? []).map((e) => ({ ...e }));
+    if (!g.verifyAudit()) throw new Error('audit chain in snapshot does not verify');
+    return g;
   }
 
   verifyAudit() {

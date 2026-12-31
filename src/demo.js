@@ -12,7 +12,8 @@ show('small api payment   ', { agent: 'research', counterparty: 'GAPI', amount: 
 show('unknown counterparty', { agent: 'research', counterparty: 'GUNKNOWN', amount: '5000000', nonce: 'api-2' });
 const big = { agent: 'research', counterparty: 'GDATA', amount: '35000000', nonce: 'data-1' };
 show('large, unapproved   ', big);
-guard.approve('research', 'data-1'); // owner approves that exact nonce
+guard.approve('research', 'data-1', { amount: '35000000', counterparty: 'GDATA', asset: 'XLM', expiresAt: now + 3600 }); // owner approves that exact payment
+show('approved, wrong counterparty', { ...big, counterparty: 'GAPI' });
 show('large, owner-approved', big);
 show('replay of api-1     ', { agent: 'research', counterparty: 'GAPI', amount: '5000000', nonce: 'api-1' });
 console.log('remaining stroops today:', guard.remainingToday('research', now));
