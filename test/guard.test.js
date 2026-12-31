@@ -37,7 +37,7 @@ test('denies unknown agent, bad counterparty, replay, non-positive and float amo
 test('per-transaction and daily caps are hard ceilings, exact cap passes', () => {
   const g = make();
   assert.equal(g.authorize(req({ amount: '40000001' }), NOW).reason, 'PER_TX_CAP_EXCEEDED');
-  g.approve('agent-1', 'n1'); g.approve('agent-1', 'n2');
+  g.approve('agent-1', 'n1', { amount: '40000000', counterparty: 'GAPI', asset: 'XLM', expiresAt: NOW + 3600 }); g.approve('agent-1', 'n2', { amount: '40000000', counterparty: 'GAPI', asset: 'XLM', expiresAt: NOW + 3600 });
   assert.equal(g.authorize(req({ amount: '40000000' }), NOW).decision, 'ALLOW');
   assert.equal(g.authorize(req({ nonce: 'n2', amount: '40000000' }), NOW).decision, 'ALLOW');
   assert.equal(g.authorize(req({ nonce: 'n3', amount: '20000001' }), NOW).reason, 'DAILY_CAP_EXCEEDED');
@@ -46,7 +46,7 @@ test('per-transaction and daily caps are hard ceilings, exact cap passes', () =>
 test('large payments need owner approval and do not consume the nonce first', () => {
   const g = make();
   assert.equal(g.authorize(req({ amount: '30000000' }), NOW).decision, 'REQUIRE_APPROVAL');
-  g.approve('agent-1', 'n1');
+  g.approve('agent-1', 'n1', { amount: '30000000', counterparty: 'GAPI', asset: 'XLM', expiresAt: NOW + 3600 });
   assert.equal(g.authorize(req({ amount: '30000000' }), NOW).decision, 'ALLOW');
 });
 test('pause and expiry stop payments; budget resets next UTC day', () => {
@@ -71,11 +71,11 @@ test('a request cannot approve itself; approval is exact agent+nonce', () => {
   const g = make();
   // Caller-supplied flag is ignored, exactly as the contract has no such input.
   assert.equal(g.authorize(req({ amount: '30000000', ownerApproved: true }), NOW).decision, 'REQUIRE_APPROVAL');
-  g.approve('agent-1', 'other-nonce');
+  g.approve('agent-1', 'other-nonce', { amount: '30000000', counterparty: 'GAPI', asset: 'XLM', expiresAt: NOW + 3600 });
   assert.equal(g.authorize(req({ amount: '30000000' }), NOW).decision, 'REQUIRE_APPROVAL');
-  g.approve('agent-1', 'n1');
+  g.approve('agent-1', 'n1', { amount: '30000000', counterparty: 'GAPI', asset: 'XLM', expiresAt: NOW + 3600 });
   assert.equal(g.authorize(req({ amount: '30000000' }), NOW).decision, 'ALLOW');
-  assert.throws(() => g.approve('nobody', 'n1'));
+  assert.throws(() => g.approve('nobody', 'n1', { amount: '30000000', counterparty: 'GAPI', asset: 'XLM', expiresAt: NOW + 3600 }));
 });
 test('denied requests consume neither nonce nor budget; missing counterparty denied', () => {
   const g = make();
@@ -106,4 +106,63 @@ test('lowering the cap mid-day blocks more spend and never reports negative', ()
   assert.equal(g.remainingToday('agent-1', NOW), '0');
   assert.equal(g.authorize(req({ nonce: 'n2', amount: '1' }), NOW).reason, 'DAILY_CAP_EXCEEDED');
   assert.equal(g.authorize(req(), NOW).reason, 'REPLAYED_NONCE'); // nonces survive policy changes
+});
+
+test('approval is single-use and can be revoked before use', () => {
+  const g = make();
+  g.approve('agent-1', 'n1', { amount: '30000000', counterparty: 'GAPI', asset: 'XLM', expiresAt: NOW + 3600 });
+  assert.equal(g.revokeApproval('agent-1', 'n1'), true);
+  assert.equal(g.authorize(req({ amount: '30000000' }), NOW).decision, 'REQUIRE_APPROVAL');
+  g.approve('agent-1', 'n1', { amount: '30000000', counterparty: 'GAPI', asset: 'XLM', expiresAt: NOW + 3600 });
+  assert.equal(g.authorize(req({ amount: '30000000' }), NOW).decision, 'ALLOW');
+  assert.equal(g.revokeApproval('agent-1', 'n1'), false); // already consumed
+});
+test('decision codes match the Soroban contract (0/1/2)', () => {
+  const g = make();
+  assert.equal(g.evaluate(req(), NOW).code, 0);
+  assert.equal(g.evaluate(req({ counterparty: 'GEVIL' }), NOW).code, 1);
+  assert.equal(g.evaluate(req({ amount: '30000000' }), NOW).code, 2);
+});
+test('malformed requests and policies are denied or rejected, never crash', () => {
+  const g = make();
+  assert.equal(g.authorize(null, NOW).reason, 'INVALID_REQUEST');
+  assert.equal(g.authorize(req(), -1).reason, 'INVALID_TIME');
+  assert.throws(() => g.setPolicy('', { dailyCap: '1', perTxCap: '1' }));
+  assert.throws(() => g.setPolicy('a', { dailyCap: '1', perTxCap: '1', allowlist: 'GAPI' }));
+  assert.throws(() => g.setPolicy('a', { dailyCap: '1', perTxCap: '1', allowlist: [''] }));
+  assert.throws(() => g.setPolicy('a', { dailyCap: '1', perTxCap: '1', expiresAt: 1.5 }));
+});
+test('state snapshot survives a restart; tampered snapshot is rejected', () => {
+  const g = make();
+  g.authorize(req(), NOW);
+  g.approve('agent-1', 'n2', { amount: '30000000', counterparty: 'GAPI', asset: 'XLM', expiresAt: NOW + 3600 });
+  const restored = SpendGuard.importState(JSON.parse(JSON.stringify(g.exportState())));
+  assert.equal(restored.remainingToday('agent-1', NOW), '90000000');
+  assert.equal(restored.authorize(req(), NOW).reason, 'REPLAYED_NONCE');
+  assert.equal(restored.authorize(req({ nonce: 'n2', amount: '30000000' }), NOW).decision, 'ALLOW');
+  const bad = g.exportState(); bad.audit[0].amount = '1';
+  assert.throws(() => SpendGuard.importState(bad), /audit chain/);
+});
+
+test('approval binds amount, counterparty, asset and expiry (negative tests)', () => {
+  const g = make();
+  const big = req({ amount: '30000000' });
+  // Unbound approval is refused at approve() time.
+  assert.throws(() => g.approve('agent-1', 'n1'), /must bind/);
+  assert.throws(() => g.approve('agent-1', 'n1', { amount: '30000000' }));
+  // Amount mismatch: approved 3 XLM cannot authorize 3.5 XLM, and is not consumed.
+  g.approve('agent-1', 'n1', { amount: '30000000', counterparty: 'GAPI', asset: 'XLM', expiresAt: NOW + 3600 });
+  assert.equal(g.authorize(req({ amount: '35000000' }), NOW).reason, 'APPROVAL_MISMATCH');
+  assert.equal(g.authorize(big, NOW).decision, 'ALLOW'); // exact payment still works
+});
+test('approval mismatch on counterparty and asset; expired approval does not satisfy', () => {
+  const g = make();
+  g.approve('agent-1', 'n1', { amount: '30000000', counterparty: 'GDATA', asset: 'XLM', expiresAt: NOW + 3600 });
+  assert.equal(g.authorize(req({ amount: '30000000' }), NOW).reason, 'APPROVAL_MISMATCH'); // GAPI != GDATA
+  assert.equal(g.authorize(req({ amount: '30000000', counterparty: 'GDATA', asset: 'USDC' }), NOW).reason, 'APPROVAL_MISMATCH');
+  assert.equal(g.authorize(req({ amount: '30000000', counterparty: 'GDATA' }), NOW).decision, 'ALLOW');
+  const h = make();
+  h.approve('agent-1', 'n1', { amount: '30000000', counterparty: 'GAPI', asset: 'XLM', expiresAt: NOW + 60 });
+  assert.equal(h.authorize(req({ amount: '30000000' }), NOW + 60).reason, 'APPROVAL_EXPIRED');
+  assert.equal(h.remainingToday('agent-1', NOW + 60), '100000000'); // nothing consumed
 });
