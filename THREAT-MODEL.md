@@ -1,6 +1,6 @@
 # Threat model — Stellar Agent Spend Guard
 
-One page, honest limits. This is a policy layer, not a wallet and not custody.
+One page, honest limits. Policy layer; vault mode custodies funds by design.
 
 ## Assets and actors
 
@@ -11,10 +11,11 @@ One page, honest limits. This is a policy layer, not a wallet and not custody.
   prompt-injected or buggy: it may request payments to wrong counterparties,
   replay nonces, inflate amounts, or claim owner approval it does not have.
 - **Counterparty** is untrusted; allowlist membership is the only trust signal.
-- **Payment client / integrator** should call `authorize_and_pay`, which
-  checks policy and moves the agent's own SAC balance in one transaction.
-  An agent that can sign a *different* payment without the guard is still
-  outside what this can enforce — the guard never custodies funds or keys.
+- **Payment client / integrator** calls `authorize_and_pay` (agent
+  balance) or `authorize_and_pay_vault` (contract-custodied funds). Vault
+  funds can leave only through the policy check or owner withdraw, so the
+  agent key alone cannot bypass policy for vault funds. Funds left on the
+  agent's own key can still be signed away outside the guard.
 
 ## What the guard stops (tested)
 
@@ -26,7 +27,7 @@ One page, honest limits. This is a policy layer, not a wallet and not custody.
 - Self-approval: no caller-supplied approval flag exists in JS or contract;
   approval is a separate owner action (`require_auth` on-chain).
 - Approval substitution: an approval binds agent + nonce + amount +
-  counterparty + asset + expiry. A different amount, counterparty, or asset,
+  counterparty + asset + memo + expiry. A different amount, counterparty, or asset,
   or use after expiry, returns `REQUIRE_APPROVAL` and does not consume the
   approval. Approvals are single-use and revocable before use.
 - Float/rounding attacks: integer stroops only; floats are denied.
@@ -35,12 +36,11 @@ One page, honest limits. This is a policy layer, not a wallet and not custody.
 
 ## What it does not stop
 
-- **Bypass by signing elsewhere.** `authorize_and_pay` is atomic for
-  payments routed through it (failed transfer reverts; budget, nonce, and
-  approval are not consumed). But if the agent's key can sign a payment
-  outside the guard, policy is advisory for that payment. Production needs
-  account-level controls (multisig / smart-account policy) so the guard is
-  the only spending path.
+- **Bypass by signing elsewhere (non-vault funds).** Vault mode closes
+  this for custodied funds: no agent withdraw path exists. But any balance
+  on the agent's own key can be signed away outside the guard, and vault
+  custody makes contract correctness part of the security boundary
+  (owner key compromise can withdraw the vault).
 - **Owner-key or integrator compromise**, social engineering of approvals,
   and allowlisting a malicious counterparty.
 - **Asset semantics.** Per-asset caps deny unregistered assets, and budgets
@@ -59,8 +59,8 @@ One page, honest limits. This is a policy layer, not a wallet and not custody.
 - **Testnet only.** The recorded contract and transactions in README are
   Stellar testnet evidence; no mainnet deployment, no users, no traction.
 - **Deployed source matches this repo** as of the 2026-12-31 redeploy
-  (per-asset policy, atomic `authorize_and_pay`, getters, decision events,
-  TTL extension). Anything changed after that deploy will be labelled.
+  (fail-closed per-asset + allowlist, memo-bound approval, atomic
+  `authorize_and_pay`, vault mode, getters, decision events, TTL). Anything changed after that deploy will be labelled.
 - **No x402/MPP integration yet.** This is the policy layer such a client
   would call before signing; no HTTP-402 flow is implemented or claimed.
 - JS core is a pre-flight check with detailed deny reasons; on-chain `DENY`

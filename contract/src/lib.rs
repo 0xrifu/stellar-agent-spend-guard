@@ -7,10 +7,10 @@
 // and neither budget, nonce, nor approval is consumed.
 use soroban_sdk::{contract, contractevent, contractimpl, contracttype, token, Address, Env, Map, String, Vec};
 
-/// Caps for one asset. When a policy carries any per-asset entries, only
-/// those assets may be paid, each against its own caps and daily budget;
-/// an unregistered asset is denied. With no entries, the policy-level caps
-/// apply to any asset (legacy behaviour, still asset-separated budgets).
+/// Caps for one asset. Per-asset entries are mandatory (fail-closed):
+/// only registered assets may be paid, each against its own caps and
+/// daily budget; an unregistered asset is denied. There is no
+/// policy-level any-asset fallback.
 #[contracttype]
 #[derive(Clone)]
 pub struct AssetPolicy {
@@ -22,13 +22,10 @@ pub struct AssetPolicy {
 #[contracttype]
 #[derive(Clone)]
 pub struct Policy {
-    pub daily_cap: i128,
-    pub per_tx_cap: i128,
-    pub approval_threshold: i128, // 0 = disabled
     pub expires_at: u64,          // 0 = no expiry
     pub paused: bool,
-    pub allowlist: Vec<Address>,  // empty = any counterparty
-    pub assets: Map<Address, AssetPolicy>, // empty = policy-level caps
+    pub allowlist: Vec<Address>,  // mandatory non-empty (fail-closed)
+    pub assets: Map<Address, AssetPolicy>, // mandatory non-empty (fail-closed)
 }
 
 /// Owner approval bound to one exact payment, not just agent + nonce.
@@ -38,6 +35,7 @@ pub struct Approval {
     pub amount: i128,
     pub counterparty: Address,
     pub asset: Address, // SAC / token contract address the payment is in
+    pub memo: String,   // exact payment memo/reference the owner approved
     pub expires_at: u64,
 }
 
@@ -84,6 +82,8 @@ pub struct Decision {
     pub counterparty: Address,
     pub asset: Address,
     pub nonce: String,
+    pub memo: String,
+    pub vault: bool,
 }
 
 #[contract]
@@ -105,9 +105,8 @@ impl SpendGuard {
 
     pub fn set_policy(env: Env, agent: Address, policy: Policy) {
         Self::owner(&env).require_auth();
-        if policy.daily_cap < 0 || policy.per_tx_cap < 0 || policy.approval_threshold < 0 {
-            panic!("negative cap");
-        }
+        if policy.assets.is_empty() { panic!("assets required: fail-closed, no any-asset mode"); }
+        if policy.allowlist.is_empty() { panic!("allowlist required: fail-closed, no any-counterparty mode"); }
         for (_, a) in policy.assets.iter() {
             if a.daily_cap < 0 || a.per_tx_cap < 0 || a.approval_threshold < 0 {
                 panic!("negative asset cap");
@@ -131,11 +130,11 @@ impl SpendGuard {
     /// Owner pre-approves one exact payment: agent + nonce bound to amount,
     /// counterparty, asset, and expiry. Never a caller boolean.
     pub fn approve(env: Env, agent: Address, nonce: String, amount: i128,
-                   counterparty: Address, asset: Address, expires_at: u64) {
+                   counterparty: Address, asset: Address, memo: String, expires_at: u64) {
         Self::owner(&env).require_auth();
         if amount <= 0 { panic!("non-positive approval amount"); }
         let key = Key::Approval(agent, nonce);
-        env.storage().persistent().set(&key, &Approval { amount, counterparty, asset, expires_at });
+        env.storage().persistent().set(&key, &Approval { amount, counterparty, asset, memo, expires_at });
         env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 
@@ -170,7 +169,10 @@ impl SpendGuard {
     /// Pure policy check: mutates nothing except TTL extension on entries
     /// it reads. Returns the decision and, on ALLOW, what to commit.
     fn check(env: &Env, agent: &Address, counterparty: &Address,
-             amount: i128, asset: &Address, nonce: &String) -> (u32, Option<Commit>) {
+             amount: i128, asset: &Address, nonce: &String, memo: &String) -> (u32, Option<Commit>) {
+        // Instance TTL extends on the authorize path too, not only on
+        // owner-gated calls, so an active agent cannot archive the owner.
+        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
         let policy_key = Key::Policy(agent.clone());
         let Some(p) = env.storage().persistent().get::<_, Policy>(&policy_key)
             else { return (DENY, None) };
@@ -183,18 +185,13 @@ impl SpendGuard {
             env.storage().persistent().extend_ttl(&nonce_key, TTL_THRESHOLD, TTL_EXTEND_TO);
             return (DENY, None);
         }
-        if !p.allowlist.is_empty() && !p.allowlist.contains(counterparty) {
+        if !p.allowlist.contains(counterparty) {
             return (DENY, None);
         }
-        // Per-asset caps when configured; unregistered asset denies.
-        let caps = if p.assets.is_empty() {
-            AssetPolicy { daily_cap: p.daily_cap, per_tx_cap: p.per_tx_cap,
-                          approval_threshold: p.approval_threshold }
-        } else {
-            match p.assets.get(asset.clone()) {
-                Some(a) => a,
-                None => return (DENY, None),
-            }
+        // Per-asset caps are mandatory; unregistered asset denies.
+        let caps = match p.assets.get(asset.clone()) {
+            Some(a) => a,
+            None => return (DENY, None),
         };
         if amount > caps.per_tx_cap { return (DENY, None); }
         let day = now / 86_400;
@@ -213,7 +210,8 @@ impl SpendGuard {
             // Mismatched or expired approval does not satisfy the threshold
             // and is not consumed; the exact approved payment still can.
             if now >= a.expires_at || a.amount != amount
-                || &a.counterparty != counterparty || &a.asset != asset {
+                || &a.counterparty != counterparty || &a.asset != asset
+                || &a.memo != memo {
                 return (REQUIRE_APPROVAL, None);
             }
             approval_key = Some(key);
@@ -232,42 +230,69 @@ impl SpendGuard {
     }
 
     fn publish(env: &Env, agent: &Address, counterparty: &Address,
-               amount: i128, asset: &Address, nonce: &String, code: u32, paid: bool) {
+               amount: i128, asset: &Address, nonce: &String, memo: &String,
+               code: u32, paid: bool, vault: bool) {
         Decision { agent: agent.clone(), code, paid, amount,
                    counterparty: counterparty.clone(), asset: asset.clone(),
-                   nonce: nonce.clone() }.publish(env);
+                   nonce: nonce.clone(), memo: memo.clone(), vault }.publish(env);
     }
 
-    /// Policy oracle form: only ALLOW consumes nonce, budget, and approval.
-    /// Prefer `authorize_and_pay` so authorization and payment are atomic.
-    pub fn authorize(env: Env, agent: Address, counterparty: Address,
-                     amount: i128, asset: Address, nonce: String) -> u32 {
-        agent.require_auth();
-        let (code, commit) = Self::check(&env, &agent, &counterparty, amount, &asset, &nonce);
-        if let Some(c) = commit { Self::commit(&env, c); }
-        Self::publish(&env, &agent, &counterparty, amount, &asset, &nonce, code, false);
+    /// Read-only dry run: same check as authorize_and_pay, commits
+    /// nothing, moves nothing. This replaces the old `authorize` oracle,
+    /// which consumed budget without paying (a footgun: callers could
+    /// burn budget, or treat ALLOW as payment). There is deliberately
+    /// no non-paying commit path anymore.
+    pub fn evaluate(env: Env, agent: Address, counterparty: Address,
+                    amount: i128, asset: Address, nonce: String, memo: String) -> u32 {
+        let (code, _) = Self::check(&env, &agent, &counterparty, amount, &asset, &nonce, &memo);
         code
     }
 
     /// Atomic form: on ALLOW, transfers `amount` of the SAC `asset` from
     /// agent to counterparty in this same transaction, then commits budget,
-    /// nonce, and approval. If the transfer fails (insufficient balance,
-    /// frozen trustline, ...), the transaction reverts and nothing is
-    /// consumed. On DENY / REQUIRE_APPROVAL nothing moves and the code is
-    /// returned. The agent must authorize both this call and the token
-    /// transfer sub-invocation (the Stellar CLI signs both from simulation).
+    /// nonce, and approval. If the transfer fails, the transaction reverts
+    /// and nothing is consumed. The agent must authorize both this call
+    /// and the token transfer sub-invocation.
     pub fn authorize_and_pay(env: Env, agent: Address, counterparty: Address,
-                             amount: i128, asset: Address, nonce: String) -> u32 {
+                             amount: i128, asset: Address, nonce: String, memo: String) -> u32 {
         agent.require_auth();
-        let (code, commit) = Self::check(&env, &agent, &counterparty, amount, &asset, &nonce);
+        Self::pay(&env, &agent, &counterparty, amount, &asset, &nonce, &memo, false)
+    }
+
+    /// Guard-only spend path (vault mode): funds custodied by this
+    /// contract can leave ONLY through this policy-checked call (or the
+    /// owner's withdraw). The agent key alone cannot move vault funds:
+    /// it can trigger payments, but every payment is capped, allowlisted,
+    /// replay-protected, and approval-bound by the same check. Fund the
+    /// vault with a plain SAC transfer to the contract address.
+    /// Custody tradeoff: the contract now holds funds, so its correctness
+    /// is part of the security boundary (see THREAT-MODEL.md).
+    pub fn authorize_and_pay_vault(env: Env, agent: Address, counterparty: Address,
+                                   amount: i128, asset: Address, nonce: String, memo: String) -> u32 {
+        agent.require_auth();
+        Self::pay(&env, &agent, &counterparty, amount, &asset, &nonce, &memo, true)
+    }
+
+    fn pay(env: &Env, agent: &Address, counterparty: &Address, amount: i128,
+           asset: &Address, nonce: &String, memo: &String, vault: bool) -> u32 {
+        let (code, commit) = Self::check(env, agent, counterparty, amount, asset, nonce, memo);
         if let Some(c) = commit {
-            token::Client::new(&env, &asset).transfer(&agent, &counterparty, &amount);
-            Self::commit(&env, c);
-            Self::publish(&env, &agent, &counterparty, amount, &asset, &nonce, code, true);
+            let from = if vault { env.current_contract_address() } else { agent.clone() };
+            token::Client::new(env, asset).transfer(&from, counterparty, &amount);
+            Self::commit(env, c);
+            Self::publish(env, agent, counterparty, amount, asset, nonce, memo, code, true, vault);
         } else {
-            Self::publish(&env, &agent, &counterparty, amount, &asset, &nonce, code, false);
+            Self::publish(env, agent, counterparty, amount, asset, nonce, memo, code, false, vault);
         }
         code
+    }
+
+    /// Owner-only vault recovery. The agent has no withdraw path.
+    pub fn owner_withdraw(env: Env, asset: Address, to: Address, amount: i128) {
+        Self::owner(&env).require_auth();
+        if amount <= 0 { panic!("non-positive withdraw amount"); }
+        token::Client::new(&env, &asset)
+            .transfer(&env.current_contract_address(), &to, &amount);
     }
 }
 
@@ -282,6 +307,7 @@ mod test {
     struct Fixture {
         env: Env,
         client: SpendGuardClient<'static>,
+        contract_id: Address,
         owner: Address,
         agent: Address,
         api: Address,
@@ -290,15 +316,19 @@ mod test {
         usdc: Address,
     }
 
-    fn policy(env: &Env, api: &Address, data: &Address) -> Policy {
+    fn caps() -> AssetPolicy {
+        AssetPolicy { daily_cap: 100_000_000, per_tx_cap: 40_000_000, approval_threshold: 30_000_000 }
+    }
+
+    fn policy(env: &Env, f_api: &Address, f_data: &Address, xlm: &Address, usdc: &Address) -> Policy {
+        let mut assets = Map::new(env);
+        assets.set(xlm.clone(), caps());
+        assets.set(usdc.clone(), caps());
         Policy {
-            daily_cap: 100_000_000,
-            per_tx_cap: 40_000_000,
-            approval_threshold: 30_000_000,
             expires_at: NOW + 86_400,
             paused: false,
-            allowlist: SdkVec::from_array(env, [api.clone(), data.clone()]),
-            assets: Map::new(env),
+            allowlist: SdkVec::from_array(env, [f_api.clone(), f_data.clone()]),
+            assets,
         }
     }
 
@@ -312,86 +342,92 @@ mod test {
         let agent = Address::generate(&env);
         let api = Address::generate(&env);
         let data = Address::generate(&env);
-        let xlm = Address::generate(&env);
-        let usdc = Address::generate(&env);
+        // Real SACs so authorize_and_pay actually moves balances.
+        let xlm = env.register_stellar_asset_contract_v2(owner.clone()).address();
+        let usdc = env.register_stellar_asset_contract_v2(owner.clone()).address();
+        for asset in [&xlm, &usdc] {
+            token::StellarAssetClient::new(&env, asset).mint(&agent, &1_000_000_000);
+        }
         client.init(&owner);
-        client.set_policy(&agent, &policy(&env, &api, &data));
-        Fixture { env, client, owner, agent, api, data, xlm, usdc }
+        client.set_policy(&agent, &policy(&env, &api, &data, &xlm, &usdc));
+        Fixture { env, client, contract_id, owner, agent, api, data, xlm, usdc }
     }
 
-    fn nonce(env: &Env, s: &str) -> String { String::from_str(env, s) }
+    fn n(env: &Env, s: &str) -> String { String::from_str(env, s) }
+    fn memo(env: &Env) -> String { String::from_str(env, "") }
 
     #[test]
-    fn allow_consumes_budget_and_replay_denies() {
+    fn allow_pays_consumes_budget_and_replay_denies() {
         let f = setup();
-        assert_eq!(f.client.authorize(&f.agent, &f.api, &10_000_000, &f.xlm, &nonce(&f.env, "n1")), ALLOW);
-        assert_eq!(f.client.authorize(&f.agent, &f.api, &10_000_000, &f.xlm, &nonce(&f.env, "n1")), DENY);
+        assert_eq!(f.client.evaluate(&f.agent, &f.api, &10_000_000, &f.xlm, &n(&f.env, "n1"), &memo(&f.env)), ALLOW);
+        assert_eq!(f.client.spent_today(&f.agent, &f.xlm), 0); // evaluate commits nothing
+        assert_eq!(f.client.authorize_and_pay(&f.agent, &f.api, &10_000_000, &f.xlm, &n(&f.env, "n1"), &memo(&f.env)), ALLOW);
+        assert_eq!(token::Client::new(&f.env, &f.xlm).balance(&f.api), 10_000_000);
+        assert_eq!(f.client.authorize_and_pay(&f.agent, &f.api, &10_000_000, &f.xlm, &n(&f.env, "n1"), &memo(&f.env)), DENY);
         assert_eq!(f.client.spent_today(&f.agent, &f.xlm), 10_000_000);
-        assert_eq!(f.client.spent_today(&f.agent, &f.usdc), 0); // budgets are per-asset
+        assert_eq!(f.client.spent_today(&f.agent, &f.usdc), 0);
     }
 
     #[test]
     fn caps_allowlist_and_unknown_counterparty_deny() {
         let f = setup();
         let evil = Address::generate(&f.env);
-        assert_eq!(f.client.authorize(&f.agent, &evil, &10_000_000, &f.xlm, &nonce(&f.env, "n1")), DENY);
-        assert_eq!(f.client.authorize(&f.agent, &f.api, &40_000_001, &f.xlm, &nonce(&f.env, "n2")), DENY);
-        assert_eq!(f.client.authorize(&f.agent, &f.api, &0, &f.xlm, &nonce(&f.env, "n3")), DENY);
+        assert_eq!(f.client.authorize_and_pay(&f.agent, &evil, &10_000_000, &f.xlm, &n(&f.env, "n1"), &memo(&f.env)), DENY);
+        assert_eq!(f.client.authorize_and_pay(&f.agent, &f.api, &40_000_001, &f.xlm, &n(&f.env, "n2"), &memo(&f.env)), DENY);
+        assert_eq!(f.client.authorize_and_pay(&f.agent, &f.api, &0, &f.xlm, &n(&f.env, "n3"), &memo(&f.env)), DENY);
     }
 
     #[test]
-    fn bound_approval_exact_payment_allows_mismatch_and_expiry_do_not() {
+    fn bound_approval_exact_payment_and_memo_allow_mismatch_and_expiry_do_not() {
         let f = setup();
-        assert_eq!(f.client.authorize(&f.agent, &f.api, &30_000_000, &f.xlm, &nonce(&f.env, "n1")), REQUIRE_APPROVAL);
-        f.client.approve(&f.agent, &nonce(&f.env, "n1"), &30_000_000, &f.api, &f.xlm, &(NOW + 3600));
-        assert!(f.client.get_approval(&f.agent, &nonce(&f.env, "n1")).is_some());
-        assert_eq!(f.client.authorize(&f.agent, &f.api, &35_000_000, &f.xlm, &nonce(&f.env, "n1")), REQUIRE_APPROVAL);
-        assert_eq!(f.client.authorize(&f.agent, &f.data, &30_000_000, &f.xlm, &nonce(&f.env, "n1")), REQUIRE_APPROVAL);
-        assert_eq!(f.client.authorize(&f.agent, &f.api, &30_000_000, &f.usdc, &nonce(&f.env, "n1")), REQUIRE_APPROVAL);
-        assert_eq!(f.client.authorize(&f.agent, &f.api, &30_000_000, &f.xlm, &nonce(&f.env, "n1")), ALLOW);
-        assert!(f.client.get_approval(&f.agent, &nonce(&f.env, "n1")).is_none()); // single-use
-        f.client.approve(&f.agent, &nonce(&f.env, "n2"), &30_000_000, &f.api, &f.xlm, &(NOW + 60));
+        assert_eq!(f.client.authorize_and_pay(&f.agent, &f.api, &30_000_000, &f.xlm, &n(&f.env, "n1"), &n(&f.env, "inv-1")), REQUIRE_APPROVAL);
+        f.client.approve(&f.agent, &n(&f.env, "n1"), &30_000_000, &f.api, &f.xlm, &n(&f.env, "inv-1"), &(NOW + 3600));
+        assert!(f.client.get_approval(&f.agent, &n(&f.env, "n1")).is_some());
+        assert_eq!(f.client.authorize_and_pay(&f.agent, &f.api, &35_000_000, &f.xlm, &n(&f.env, "n1"), &n(&f.env, "inv-1")), REQUIRE_APPROVAL);
+        assert_eq!(f.client.authorize_and_pay(&f.agent, &f.data, &30_000_000, &f.xlm, &n(&f.env, "n1"), &n(&f.env, "inv-1")), REQUIRE_APPROVAL);
+        assert_eq!(f.client.authorize_and_pay(&f.agent, &f.api, &30_000_000, &f.usdc, &n(&f.env, "n1"), &n(&f.env, "inv-1")), REQUIRE_APPROVAL);
+        assert_eq!(f.client.authorize_and_pay(&f.agent, &f.api, &30_000_000, &f.xlm, &n(&f.env, "n1"), &n(&f.env, "inv-2")), REQUIRE_APPROVAL);
+        assert_eq!(f.client.authorize_and_pay(&f.agent, &f.api, &30_000_000, &f.xlm, &n(&f.env, "n1"), &n(&f.env, "inv-1")), ALLOW);
+        assert!(f.client.get_approval(&f.agent, &n(&f.env, "n1")).is_none());
+        f.client.approve(&f.agent, &n(&f.env, "n2"), &30_000_000, &f.api, &f.xlm, &memo(&f.env), &(NOW + 60));
         f.env.ledger().with_mut(|li| li.timestamp = NOW + 60);
-        assert_eq!(f.client.authorize(&f.agent, &f.api, &30_000_000, &f.xlm, &nonce(&f.env, "n2")), REQUIRE_APPROVAL);
+        assert_eq!(f.client.authorize_and_pay(&f.agent, &f.api, &30_000_000, &f.xlm, &n(&f.env, "n2"), &memo(&f.env)), REQUIRE_APPROVAL);
     }
 
     #[test]
     fn daily_cap_is_a_hard_ceiling_across_approved_payments() {
         let f = setup();
-        for n in ["n1", "n2"] {
-            f.client.approve(&f.agent, &nonce(&f.env, n), &40_000_000, &f.api, &f.xlm, &(NOW + 3600));
-            assert_eq!(f.client.authorize(&f.agent, &f.api, &40_000_000, &f.xlm, &nonce(&f.env, n)), ALLOW);
+        for nonce in ["n1", "n2"] {
+            f.client.approve(&f.agent, &n(&f.env, nonce), &40_000_000, &f.api, &f.xlm, &memo(&f.env), &(NOW + 3600));
+            assert_eq!(f.client.authorize_and_pay(&f.agent, &f.api, &40_000_000, &f.xlm, &n(&f.env, nonce), &memo(&f.env)), ALLOW);
         }
-        assert_eq!(f.client.authorize(&f.agent, &f.api, &20_000_001, &f.xlm, &nonce(&f.env, "n3")), DENY);
-        assert_eq!(f.client.authorize(&f.agent, &f.api, &20_000_000, &f.xlm, &nonce(&f.env, "n4")), ALLOW);
+        assert_eq!(f.client.authorize_and_pay(&f.agent, &f.api, &20_000_001, &f.xlm, &n(&f.env, "n3"), &memo(&f.env)), DENY);
+        assert_eq!(f.client.authorize_and_pay(&f.agent, &f.api, &20_000_000, &f.xlm, &n(&f.env, "n4"), &memo(&f.env)), ALLOW);
     }
 
     #[test]
     fn pause_and_policy_expiry_stop_payments() {
         let f = setup();
         f.client.set_paused(&f.agent, &true);
-        assert_eq!(f.client.authorize(&f.agent, &f.api, &10_000_000, &f.xlm, &nonce(&f.env, "n1")), DENY);
+        assert_eq!(f.client.authorize_and_pay(&f.agent, &f.api, &10_000_000, &f.xlm, &n(&f.env, "n1"), &memo(&f.env)), DENY);
         f.client.set_paused(&f.agent, &false);
         f.env.ledger().with_mut(|li| li.timestamp = NOW + 86_400);
-        assert_eq!(f.client.authorize(&f.agent, &f.api, &10_000_000, &f.xlm, &nonce(&f.env, "n1")), DENY);
+        assert_eq!(f.client.authorize_and_pay(&f.agent, &f.api, &10_000_000, &f.xlm, &n(&f.env, "n1"), &memo(&f.env)), DENY);
     }
 
     #[test]
-    fn per_asset_policy_denies_unregistered_and_separates_budgets() {
+    fn fail_closed_policy_requires_assets_and_allowlist() {
         let f = setup();
-        let mut assets = Map::new(&f.env);
-        assets.set(f.xlm.clone(), AssetPolicy { daily_cap: 50_000_000, per_tx_cap: 50_000_000, approval_threshold: 0 });
-        assets.set(f.usdc.clone(), AssetPolicy { daily_cap: 5_000_000, per_tx_cap: 5_000_000, approval_threshold: 5_000_000 });
-        let mut p = policy(&f.env, &f.api, &f.data);
-        p.assets = assets;
-        f.client.set_policy(&f.agent, &p);
-        let eurc = Address::generate(&f.env);
-        assert_eq!(f.client.authorize(&f.agent, &f.api, &1_000_000, &eurc, &nonce(&f.env, "e1")), DENY);
-        assert_eq!(f.client.authorize(&f.agent, &f.api, &6_000_000, &f.usdc, &nonce(&f.env, "u1")), DENY);
-        assert_eq!(f.client.authorize(&f.agent, &f.api, &5_000_000, &f.usdc, &nonce(&f.env, "u2")), REQUIRE_APPROVAL);
-        assert_eq!(f.client.authorize(&f.agent, &f.api, &50_000_000, &f.xlm, &nonce(&f.env, "x1")), ALLOW);
-        assert_eq!(f.client.spent_today(&f.agent, &f.xlm), 50_000_000);
-        assert_eq!(f.client.spent_today(&f.agent, &f.usdc), 0);
+        let mut p = policy(&f.env, &f.api, &f.data, &f.xlm, &f.usdc);
+        p.assets = Map::new(&f.env);
+        assert!(f.client.try_set_policy(&f.agent, &p).is_err());
+        let mut p = policy(&f.env, &f.api, &f.data, &f.xlm, &f.usdc);
+        p.allowlist = SdkVec::new(&f.env);
+        assert!(f.client.try_set_policy(&f.agent, &p).is_err());
+        // Unregistered asset denies even though other assets are registered.
+        let eurc = f.env.register_stellar_asset_contract_v2(f.owner.clone()).address();
+        token::StellarAssetClient::new(&f.env, &eurc).mint(&f.agent, &1_000_000);
+        assert_eq!(f.client.authorize_and_pay(&f.agent, &f.api, &1_000_000, &eurc, &n(&f.env, "e1"), &memo(&f.env)), DENY);
         assert!(f.client.get_policy(&f.agent).is_some());
         assert_eq!(f.client.get_owner(), Some(f.owner.clone()));
     }
@@ -399,40 +435,41 @@ mod test {
     #[test]
     fn authorize_and_pay_is_atomic_failed_transfer_consumes_nothing() {
         let f = setup();
-        let sac = f.env.register_stellar_asset_contract_v2(f.owner.clone());
-        let asset = sac.address();
-        let admin = token::StellarAssetClient::new(&f.env, &asset);
-        let tok = token::Client::new(&f.env, &asset);
-        // Policy for exactly this asset, generous caps.
-        let mut assets = Map::new(&f.env);
-        assets.set(asset.clone(), AssetPolicy { daily_cap: 100_000_000, per_tx_cap: 40_000_000, approval_threshold: 0 });
-        let mut p = policy(&f.env, &f.api, &f.data);
-        p.assets = assets;
-        f.client.set_policy(&f.agent, &p);
-        // Agent has no balance: transfer fails, whole call reverts.
-        assert!(f.client.try_authorize_and_pay(&f.agent, &f.api, &10_000_000, &asset, &nonce(&f.env, "p1")).is_err());
-        assert_eq!(f.client.spent_today(&f.agent, &asset), 0);
-        // Fund the agent; the same nonce now succeeds and money moves.
-        admin.mint(&f.agent, &25_000_000);
-        assert_eq!(f.client.authorize_and_pay(&f.agent, &f.api, &10_000_000, &asset, &nonce(&f.env, "p1")), ALLOW);
-        assert!(!f.env.events().all().events().is_empty()); // decision event published
-        assert_eq!(tok.balance(&f.agent), 15_000_000);
-        assert_eq!(tok.balance(&f.api), 10_000_000);
-        assert_eq!(f.client.spent_today(&f.agent, &asset), 10_000_000);
-        // Replay denies and moves nothing; over-cap denies and moves nothing.
-        assert_eq!(f.client.authorize_and_pay(&f.agent, &f.api, &10_000_000, &asset, &nonce(&f.env, "p1")), DENY);
-        assert_eq!(f.client.authorize_and_pay(&f.agent, &f.api, &40_000_001, &asset, &nonce(&f.env, "p2")), DENY);
-        assert_eq!(tok.balance(&f.api), 10_000_000);
+        let broke = Address::generate(&f.env);
+        f.client.set_policy(&broke, &policy(&f.env, &f.api, &f.data, &f.xlm, &f.usdc));
+        assert!(f.client.try_authorize_and_pay(&broke, &f.api, &10_000_000, &f.xlm, &n(&f.env, "p1"), &memo(&f.env)).is_err());
+        assert_eq!(f.client.spent_today(&broke, &f.xlm), 0);
+        token::StellarAssetClient::new(&f.env, &f.xlm).mint(&broke, &25_000_000);
+        assert_eq!(f.client.authorize_and_pay(&broke, &f.api, &10_000_000, &f.xlm, &n(&f.env, "p1"), &memo(&f.env)), ALLOW);
+        assert!(!f.env.events().all().events().is_empty());
+        assert_eq!(f.client.spent_today(&broke, &f.xlm), 10_000_000);
+    }
+
+    #[test]
+    fn vault_is_guard_only_spend_path_and_owner_can_withdraw() {
+        let f = setup();
+        // Owner funds the vault; agent balance is irrelevant in vault mode.
+        token::StellarAssetClient::new(&f.env, &f.xlm).mint(&f.contract_id, &50_000_000);
+        assert_eq!(f.client.authorize_and_pay_vault(&f.agent, &f.api, &10_000_000, &f.xlm, &n(&f.env, "v1"), &memo(&f.env)), ALLOW);
+        assert_eq!(token::Client::new(&f.env, &f.xlm).balance(&f.api), 10_000_000);
+        assert_eq!(token::Client::new(&f.env, &f.xlm).balance(&f.contract_id), 40_000_000);
+        // Over-cap and unknown counterparty cannot drain the vault.
+        assert_eq!(f.client.authorize_and_pay_vault(&f.agent, &f.api, &40_000_001, &f.xlm, &n(&f.env, "v2"), &memo(&f.env)), DENY);
+        let evil = Address::generate(&f.env);
+        assert_eq!(f.client.authorize_and_pay_vault(&f.agent, &evil, &10_000_000, &f.xlm, &n(&f.env, "v3"), &memo(&f.env)), DENY);
+        assert_eq!(token::Client::new(&f.env, &f.xlm).balance(&f.contract_id), 40_000_000);
+        f.client.owner_withdraw(&f.xlm, &f.owner, &40_000_000);
+        assert_eq!(token::Client::new(&f.env, &f.xlm).balance(&f.contract_id), 0);
     }
 
     #[test]
     fn owner_and_agent_auth_are_required() {
         let f = setup();
         f.env.set_auths(&[]);
-        // No auth entries: owner-gated and agent-gated calls must fail.
         assert!(f.client.try_set_paused(&f.agent, &true).is_err());
-        assert!(f.client.try_approve(&f.agent, &nonce(&f.env, "n1"), &1, &f.api, &f.xlm, &(NOW + 60)).is_err());
-        assert!(f.client.try_authorize(&f.agent, &f.api, &1_000_000, &f.xlm, &nonce(&f.env, "n1")).is_err());
-        assert!(f.client.try_authorize_and_pay(&f.agent, &f.api, &1_000_000, &f.xlm, &nonce(&f.env, "n1")).is_err());
+        assert!(f.client.try_approve(&f.agent, &n(&f.env, "n1"), &1, &f.api, &f.xlm, &memo(&f.env), &(NOW + 60)).is_err());
+        assert!(f.client.try_authorize_and_pay(&f.agent, &f.api, &1_000_000, &f.xlm, &n(&f.env, "n1"), &memo(&f.env)).is_err());
+        assert!(f.client.try_authorize_and_pay_vault(&f.agent, &f.api, &1_000_000, &f.xlm, &n(&f.env, "n1"), &memo(&f.env)).is_err());
+        assert!(f.client.try_owner_withdraw(&f.xlm, &f.agent, &1).is_err());
     }
 }

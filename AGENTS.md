@@ -4,7 +4,7 @@
 Requires Node.js 20+. There are no dependencies to install.
 
 ```sh
-npm test              # JS policy-core test suite (20 tests)
+npm test              # JS policy-core test suite (22 tests)
 npm run demo          # allow / deny / require-approval / mismatch / approved / replay
 npm run verify:testnet  # checks every recorded testnet tx on Horizon
 cd contract && cargo test  # Soroban money-path invariant unit tests
@@ -26,8 +26,11 @@ cd contract && cargo test  # Soroban money-path invariant unit tests
   single-use and revocable; mismatch/expiry returns REQUIRE_APPROVAL and
   does not consume the approval.
 - Decision codes match the contract: ALLOW 0, DENY 1, REQUIRE_APPROVAL 2.
-- Per-asset caps when configured: unregistered asset denies, budgets are
-  tracked per asset in JS and contract alike.
+- Fail-closed: policy requires non-empty allowlist and per-asset caps;
+  unregistered asset denies; budgets tracked per asset in JS and contract.
+- No non-paying commit oracle: contract `evaluate` is read-only;
+  `authorize_and_pay` / `authorize_and_pay_vault` are the only spend paths.
+- Approval binds memo too; vault funds leave only via policy or owner.
 - `authorize_and_pay` is atomic: failed SAC transfer reverts the whole
   transaction and consumes neither budget, nonce, nor approval.
 - The guard never custodies funds or holds keys.
@@ -35,8 +38,8 @@ cd contract && cargo test  # Soroban money-path invariant unit tests
 ## Honest status
 Testnet only; no mainnet deployment, no x402/MPP client integration yet, no
 users or traction claimed. Contract source was redeployed to testnet
-2026-12-31 (per-asset policy, atomic authorize_and_pay, getters, decision
-events). The deployed contract ID and transaction hashes are in README.md
+2026-12-31 (fail-closed per-asset, memo binding, atomic pay, vault mode, getters,
+decision events). The deployed contract ID and transaction hashes are in README.md
 under "Status — honest"; `npm run verify:testnet` checks them live,
 decoding function name and decision event. Anything unfinished is labelled
 as such there.

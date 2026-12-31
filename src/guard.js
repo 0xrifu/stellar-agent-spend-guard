@@ -42,14 +42,19 @@ export class SpendGuard {
   setPolicy(agent, p) {
     requireName(agent, 'agent');
     if (!p || typeof p !== 'object') throw new TypeError('policy must be an object');
-    if (p.allowlist != null && !Array.isArray(p.allowlist))
-      throw new TypeError('allowlist must be an array of counterparty strings');
-    for (const c of p.allowlist ?? []) requireName(c, 'allowlist entry');
+    // Fail-closed by default: a policy without an explicit counterparty
+    // allowlist and explicit per-asset caps authorizes nothing, so both
+    // are required. There is no "any counterparty / any asset" mode.
+    if (!Array.isArray(p.allowlist) || p.allowlist.length === 0)
+      throw new TypeError('allowlist must be a non-empty array (fail-closed: no any-counterparty mode)');
+    for (const c of p.allowlist) requireName(c, 'allowlist entry');
     const policy = {
-      dailyCap: toStroops(p.dailyCap, 'dailyCap'),
-      perTxCap: toStroops(p.perTxCap, 'perTxCap'),
+      // Legacy policy-level caps are accepted for snapshot compatibility
+      // but never authorize anything; only per-asset caps do.
+      dailyCap: p.dailyCap == null ? 0n : toStroops(p.dailyCap, 'dailyCap'),
+      perTxCap: p.perTxCap == null ? 0n : toStroops(p.perTxCap, 'perTxCap'),
       approvalThreshold: p.approvalThreshold == null ? null : toStroops(p.approvalThreshold, 'approvalThreshold'),
-      allowlist: new Set(p.allowlist ?? []),
+      allowlist: new Set(p.allowlist),
       expiresAt: p.expiresAt ?? null, // unix seconds
       paused: Boolean(p.paused),
     };
@@ -60,7 +65,10 @@ export class SpendGuard {
     if (policy.expiresAt != null && (!Number.isInteger(policy.expiresAt) || policy.expiresAt < 0))
       throw new RangeError('expiresAt must be non-negative unix seconds');
     policy.assets = new Map();
-    if (p.assets != null) {
+    if (p.assets == null || typeof p.assets !== 'object' || Array.isArray(p.assets)
+        || Object.keys(p.assets).length === 0)
+      throw new TypeError('assets must name at least one asset with caps (fail-closed: no any-asset mode)');
+    {
       if (typeof p.assets !== 'object' || Array.isArray(p.assets))
         throw new TypeError('assets must be an object mapping asset -> caps');
       for (const [asset, a] of Object.entries(p.assets)) {
@@ -107,11 +115,14 @@ export class SpendGuard {
     requireName(binding.counterparty, 'approval counterparty');
     const asset = binding.asset ?? 'XLM';
     requireName(asset, 'approval asset');
+    const memo = binding.memo ?? '';
+    if (typeof memo !== 'string' || memo.length > 64)
+      throw new TypeError('approval memo must be a string of at most 64 chars');
     if (!Number.isInteger(binding.expiresAt) || binding.expiresAt < 0)
       throw new RangeError('approval expiresAt must be non-negative unix seconds');
     this.approvals.set(JSON.stringify([agent, nonce]), {
       amount: amount.toString(), counterparty: binding.counterparty,
-      asset, expiresAt: binding.expiresAt,
+      asset, memo, expiresAt: binding.expiresAt,
     });
   }
 
@@ -138,12 +149,14 @@ export class SpendGuard {
       return { decision: 'DENY', reason: 'MISSING_COUNTERPARTY' };
     if (req.asset != null && (typeof req.asset !== 'string' || !req.asset))
       return { decision: 'DENY', reason: 'INVALID_ASSET' };
-    if (p.allowlist.size && !p.allowlist.has(req.counterparty))
+    if (req.memo != null && (typeof req.memo !== 'string' || req.memo.length > 64))
+      return { decision: 'DENY', reason: 'INVALID_MEMO' };
+    if (!p.allowlist.has(req.counterparty))
       return { decision: 'DENY', reason: 'COUNTERPARTY_NOT_ALLOWED' };
     const asset = req.asset ?? 'XLM';
-    // Per-asset policy: when assets are configured, an unregistered asset is
+    // Per-asset policy is mandatory (fail-closed): an unregistered asset is
     // denied outright — caps for one asset never authorize another.
-    const caps = p.assets.size ? p.assets.get(asset) : p;
+    const caps = p.assets.get(asset);
     if (!caps) return { decision: 'DENY', reason: 'ASSET_NOT_ALLOWED' };
     if (amount > caps.perTxCap) return { decision: 'DENY', reason: 'PER_TX_CAP_EXCEEDED' };
     const day = new Date(now * 1000).toISOString().slice(0, 10);
@@ -153,7 +166,8 @@ export class SpendGuard {
       const a = this.approvals.get(JSON.stringify([req.agent, req.nonce]));
       if (!a) return { decision: 'REQUIRE_APPROVAL', reason: 'ABOVE_APPROVAL_THRESHOLD', spent, day, amount };
       if (now >= a.expiresAt) return { decision: 'REQUIRE_APPROVAL', reason: 'APPROVAL_EXPIRED', spent, day, amount };
-      if (a.amount !== amount.toString() || a.counterparty !== req.counterparty || a.asset !== asset)
+      if (a.amount !== amount.toString() || a.counterparty !== req.counterparty || a.asset !== asset
+          || (a.memo ?? '') !== (req.memo ?? ''))
         return { decision: 'REQUIRE_APPROVAL', reason: 'APPROVAL_MISMATCH', spent, day, amount };
     }
     return { decision: 'ALLOW', reason: 'WITHIN_POLICY', spent, day, amount, asset };
@@ -176,7 +190,7 @@ export class SpendGuard {
     const prev = this.audit.at(-1)?.checksum ?? '0'.repeat(16);
     const entry = {
       at: now, agent: req?.agent ?? null, counterparty: req?.counterparty ?? null,
-      amount: String(req?.amount), asset: req?.asset ?? 'XLM', nonce: req?.nonce ?? null,
+      amount: String(req?.amount), asset: req?.asset ?? 'XLM', nonce: req?.nonce ?? null, memo: req?.memo ?? '',
       decision: r.decision, reason: r.reason, prev,
     };
     entry.checksum = checksum(JSON.stringify(entry));
@@ -187,7 +201,7 @@ export class SpendGuard {
   remainingToday(agent, now = Math.floor(Date.now() / 1000), asset = 'XLM') {
     const p = this.policies.get(agent);
     if (!p) return null;
-    const caps = p.assets.size ? p.assets.get(asset) : p;
+    const caps = p.assets.get(asset);
     if (!caps) return '0'; // unregistered asset has no budget
     const day = new Date(now * 1000).toISOString().slice(0, 10);
     const left = caps.dailyCap - (this.spent.get(JSON.stringify([agent, asset, day])) ?? 0n);

@@ -10,6 +10,7 @@ const make = () => new SpendGuard({
     approvalThreshold: '30000000',// 3 XLM
     allowlist: ['GAPI', 'GDATA'],
     expiresAt: NOW + 86400,
+    assets: { XLM: { dailyCap: '100000000', perTxCap: '40000000', approvalThreshold: '30000000' } },
   },
 });
 const req = (o = {}) => ({ agent: 'agent-1', counterparty: 'GAPI', amount: '10000000', nonce: 'n1', ...o });
@@ -55,7 +56,7 @@ test('pause and expiry stop payments; budget resets next UTC day', () => {
   assert.equal(g.authorize(req(), NOW).reason, 'PAUSED');
   g.pause('agent-1', false);
   assert.equal(g.authorize(req(), NOW + 86400).reason, 'POLICY_EXPIRED');
-  const h = new SpendGuard({ a: { dailyCap: '10', perTxCap: '10' } });
+  const h = new SpendGuard({ a: { allowlist: ['G'], assets: { XLM: { dailyCap: '10', perTxCap: '10' } } } });
   h.authorize({ agent: 'a', counterparty: 'G', amount: '10', nonce: '1' }, NOW);
   assert.equal(h.remainingToday('a', NOW + 86400), '10');
 });
@@ -86,23 +87,23 @@ test('denied requests consume neither nonce nor budget; missing counterparty den
 });
 test('agent/nonce keys cannot collide through separators', () => {
   const g = new SpendGuard({
-    'a|b': { dailyCap: '10', perTxCap: '10' },
-    a: { dailyCap: '10', perTxCap: '10' },
+    'a|b': { allowlist: ['G'], assets: { XLM: { dailyCap: '10', perTxCap: '10' } } },
+    a: { allowlist: ['G'], assets: { XLM: { dailyCap: '10', perTxCap: '10' } } },
   });
   assert.equal(g.authorize({ agent: 'a|b', counterparty: 'G', amount: '1', nonce: 'c' }, NOW).decision, 'ALLOW');
   assert.equal(g.authorize({ agent: 'a', counterparty: 'G', amount: '1', nonce: 'b|c' }, NOW).decision, 'ALLOW');
 });
 test('threshold 0 disables approval (as on-chain); invalid policies rejected', () => {
-  const g = new SpendGuard({ a: { dailyCap: '10', perTxCap: '10', approvalThreshold: '0' } });
+  const g = new SpendGuard({ a: { allowlist: ['G'], assets: { XLM: { dailyCap: '10', perTxCap: '10', approvalThreshold: '0' } } } });
   assert.equal(g.authorize({ agent: 'a', counterparty: 'G', amount: '10', nonce: '1' }, NOW).decision, 'ALLOW');
-  assert.throws(() => new SpendGuard({ a: { dailyCap: '10', perTxCap: '10', approvalThreshold: '-1' } }));
-  assert.throws(() => new SpendGuard({ a: { dailyCap: '10', perTxCap: '10', expiresAt: 'soon' } }));
-  assert.throws(() => new SpendGuard({ a: { dailyCap: 1.5, perTxCap: '10' } }));
+  assert.throws(() => new SpendGuard({ a: { allowlist: ['G'], assets: { XLM: { dailyCap: '10', perTxCap: '10', approvalThreshold: '-1' } } } }));
+  assert.throws(() => new SpendGuard({ a: { allowlist: ['G'], expiresAt: 'soon', assets: { XLM: { dailyCap: '10', perTxCap: '10' } } } }));
+  assert.throws(() => new SpendGuard({ a: { allowlist: ['G'], assets: { XLM: { dailyCap: 1.5, perTxCap: '10' } } } }));
 });
 test('lowering the cap mid-day blocks more spend and never reports negative', () => {
   const g = make();
   g.authorize(req(), NOW);
-  g.setPolicy('agent-1', { dailyCap: '5000000', perTxCap: '40000000', allowlist: ['GAPI'] });
+  g.setPolicy('agent-1', { allowlist: ['GAPI'], assets: { XLM: { dailyCap: '5000000', perTxCap: '40000000' } } });
   assert.equal(g.remainingToday('agent-1', NOW), '0');
   assert.equal(g.authorize(req({ nonce: 'n2', amount: '1' }), NOW).reason, 'DAILY_CAP_EXCEEDED');
   assert.equal(g.authorize(req(), NOW).reason, 'REPLAYED_NONCE'); // nonces survive policy changes
@@ -127,10 +128,10 @@ test('malformed requests and policies are denied or rejected, never crash', () =
   const g = make();
   assert.equal(g.authorize(null, NOW).reason, 'INVALID_REQUEST');
   assert.equal(g.authorize(req(), -1).reason, 'INVALID_TIME');
-  assert.throws(() => g.setPolicy('', { dailyCap: '1', perTxCap: '1' }));
-  assert.throws(() => g.setPolicy('a', { dailyCap: '1', perTxCap: '1', allowlist: 'GAPI' }));
-  assert.throws(() => g.setPolicy('a', { dailyCap: '1', perTxCap: '1', allowlist: [''] }));
-  assert.throws(() => g.setPolicy('a', { dailyCap: '1', perTxCap: '1', expiresAt: 1.5 }));
+  assert.throws(() => g.setPolicy('', { allowlist: ['G'], assets: { XLM: { dailyCap: '1', perTxCap: '1' } } }));
+  assert.throws(() => g.setPolicy('a', { allowlist: 'GAPI', assets: { XLM: { dailyCap: '1', perTxCap: '1' } } }));
+  assert.throws(() => g.setPolicy('a', { allowlist: [''], assets: { XLM: { dailyCap: '1', perTxCap: '1' } } }));
+  assert.throws(() => g.setPolicy('a', { allowlist: ['G'], expiresAt: 1.5, assets: { XLM: { dailyCap: '1', perTxCap: '1' } } }));
 });
 test('state snapshot survives a restart; tampered snapshot is rejected', () => {
   const g = make();
@@ -159,7 +160,7 @@ test('approval mismatch on counterparty and asset; expired approval does not sat
   const g = make();
   g.approve('agent-1', 'n1', { amount: '30000000', counterparty: 'GDATA', asset: 'XLM', expiresAt: NOW + 3600 });
   assert.equal(g.authorize(req({ amount: '30000000' }), NOW).reason, 'APPROVAL_MISMATCH'); // GAPI != GDATA
-  assert.equal(g.authorize(req({ amount: '30000000', counterparty: 'GDATA', asset: 'USDC' }), NOW).reason, 'APPROVAL_MISMATCH');
+  assert.equal(g.authorize(req({ amount: '30000000', counterparty: 'GDATA', asset: 'USDC' }), NOW).reason, 'ASSET_NOT_ALLOWED'); // unregistered asset denies before approval check
   assert.equal(g.authorize(req({ amount: '30000000', counterparty: 'GDATA' }), NOW).decision, 'ALLOW');
   const h = make();
   h.approve('agent-1', 'n1', { amount: '30000000', counterparty: 'GAPI', asset: 'XLM', expiresAt: NOW + 60 });
@@ -202,4 +203,17 @@ test('snapshot import is strict: negative spent, unbound approval, malformed key
   const dup = JSON.parse(JSON.stringify(g.exportState()));
   dup.spent.push(dup.spent[0]);
   assert.throws(() => SpendGuard.importState(dup), /duplicate/);
+});
+
+test('fail-closed defaults: no assets or empty allowlist is rejected, never any-asset/any-counterparty', () => {
+  assert.throws(() => new SpendGuard({ a: { allowlist: ['G'], dailyCap: '10', perTxCap: '10' } }), /fail-closed/);
+  assert.throws(() => new SpendGuard({ a: { allowlist: [], assets: { XLM: { dailyCap: '10', perTxCap: '10' } } } }), /fail-closed/);
+  assert.throws(() => new SpendGuard({ a: { assets: { XLM: { dailyCap: '10', perTxCap: '10' } } } }), /fail-closed/);
+});
+test('approval binds memo: wrong memo does not satisfy, exact memo allows', () => {
+  const g = make();
+  g.approve('agent-1', 'n1', { amount: '30000000', counterparty: 'GAPI', asset: 'XLM', memo: 'invoice-42', expiresAt: NOW + 3600 });
+  assert.equal(g.authorize(req({ amount: '30000000', memo: 'invoice-43' }), NOW).reason, 'APPROVAL_MISMATCH');
+  assert.equal(g.authorize(req({ amount: '30000000' }), NOW).reason, 'APPROVAL_MISMATCH');
+  assert.equal(g.authorize(req({ amount: '30000000', memo: 'invoice-42' }), NOW).decision, 'ALLOW');
 });

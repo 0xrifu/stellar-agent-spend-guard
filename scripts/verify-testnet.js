@@ -2,21 +2,27 @@
 // Checks, per transaction: Horizon `successful`, the invoked function name
 // (decoded from the operation's Sym parameter), and — while Soroban RPC
 // retention lasts (~7 days) — the contract's `decision` event decoded from
-// contractEventsXdr (code / paid / amount / nonce). After RPC retention the
+// contractEventsXdr, asserting code / paid / amount / nonce / memo / vault /
+// emitting contract ID. After RPC retention the
 // event check is reported as expired, never silently passed.
 // Usage: npm run verify:testnet   (Node 20+, uses global fetch)
-const CONTRACT = 'CDRJBBWMRAP5QCITL3DZ6R4PH3JZYL2IZBJUZRHUGBCW5DVHQXRDKYKM';
-// [label, hash, expected function|null, expected decision code|null, expected paid|null]
+const CONTRACT = 'CCBXJEX3GAAZONXIBUKHGGJKGQUHHX3S43ZDPMD7HRTF36BVTWDNM5IG';
+// [label, hash, expected function|null, expected decision code|null,
+//  expected paid|null, expected amount|null, expected nonce|null,
+//  expected memo|null, expected vault|null]
 const TXS = [
-  ['deploy', '5b7c9818fadfbe85c7c6e3848f54dcf983f3b1f17672d3fcb52d756ebf564933', null, null, null],
-  ['init', '9b59feb6c29ce6f5eac358915233b1ee9ea8baac06766a3e5abcbd3f623cdfd6', 'init', null, null],
-  ['set_policy (per-asset XLM)', '9bd612c5b84392209410ed27642bb34d30128b39f43b7583bbee43e94fee7a30', 'set_policy', null, null],
-  ['authorize_and_pay ALLOW paid 0.5 XLM', '68499d7881d1d2b464b506a96f9e291ee44343f2521d357fd9be0c730b6f8e91', 'authorize_and_pay', 0, true],
-  ['replay DENY, nothing paid', 'ee8e4b824c3c93b3b7df92282f121a874a4aabe2d681b95bc0ba28b16909e12e', 'authorize_and_pay', 1, false],
-  ['unknown counterparty DENY', '227a972a3494437b1689c1e71b5e3d7390680d0cb514e0000e0f62f003bd289d', 'authorize', 1, false],
-  ['large REQUIRE_APPROVAL, nothing paid', 'd1a316bdb98afc0f67996901d47c13bae2d3731fd90cc2d9a677ea8e2343cddd', 'authorize_and_pay', 2, false],
-  ['approve exact 3.5 XLM payment', '13ac9d49739bef966e9c8b6d504d80703ef4c5b6c34b8e9fc4a735b9b3c70b34', 'approve', null, null],
-  ['authorize_and_pay approved ALLOW paid 3.5 XLM', '520728046d83f9465076dca43b492b3f4dcf2f2b0efc14a5c52eefffec6f5408', 'authorize_and_pay', 0, true],
+  ['deploy', '4868c667a99605c9e1db033a4935ddb096c408c4ab386a2f908fcf6583a1810e', null, null, null, null, null, null, null],
+  ['init', '2e20d0d6d1ddae5640dce6c68e96157f910554f49e5049d0518f77612bdef595', 'init', null, null, null, null, null, null],
+  ['set_policy (fail-closed per-asset XLM + allowlist)', 'b0947e26bc6ab3aa27ccf4a897506afcb3a959d329bd064824e9e865180a6eda', 'set_policy', null, null, null, null, null, null],
+  ['authorize_and_pay ALLOW paid 0.5 XLM memo inv-1', '7df2b062ec3a91b2fbe8c249ffab6ac195d0d4a964f4a787502805e92f52b213', 'authorize_and_pay', 0, true, '5000000', 'a1', 'inv-1', false],
+  ['replay DENY, nothing paid', '36ad1e9f757b6904119ee8ea6336bef45c39670931f15e20cdafc9237568c3dc', 'authorize_and_pay', 1, false, '5000000', 'a1', 'inv-1', false],
+  ['unknown counterparty DENY', '2159576a94a04f0b9e7723ff74557b7274e989ec90a221d2c3c7ed60a5d69330', 'authorize_and_pay', 1, false, '5000000', 'a2', 'inv-1', false],
+  ['large REQUIRE_APPROVAL, nothing paid', 'e3a3116becfcd2d2c39619ddb157f65e554d3cd9c9c4457d73ef0b21c1c2b02d', 'authorize_and_pay', 2, false, '35000000', 'a3', 'inv-2', false],
+  ['approve exact 3.5 XLM memo inv-2', '02e407ed870f0551a12e2687fe3db9faf99aa70d5198acfe603a62f03f951709', 'approve', null, null, null, null, null, null],
+  ['authorize_and_pay approved ALLOW paid 3.5 XLM', '9a92ea6e5b57ed91670b3e6b8144041fa001557f71e7082581cba4a33441d0a9', 'authorize_and_pay', 0, true, '35000000', 'a3', 'inv-2', false],
+  ['vault fund 1 XLM owner -> contract', '079f02ee544208f98836c23e806a5cd6d84a3e2cc6cfdcd66c790c88228cec33', 'transfer', null, null, null, null, null, null],
+  ['authorize_and_pay_vault ALLOW paid 0.5 XLM', '44b761dcaa41057e1b1b1d65d8c80122da90da5fd804285402574e15000b508d', 'authorize_and_pay_vault', 0, true, '5000000', 'v1', 'vault-1', true],
+  ['owner_withdraw remaining 0.5 XLM', 'd996d75d0c48e4f79c5148f13bc98dd2942f12d1a2582db7a9d1e2aea5474ab3', 'owner_withdraw', null, null, null, null, null, null],
 ];
 
 // --- minimal XDR ScVal decoder (only the types our events/params use) ---
@@ -68,19 +74,38 @@ function scVal(r) {
     default: throw new Error(`ScVal type ${type} not decoded`);
   }
 }
+// StrKey encode a contract hash (version byte 16 = 'C', CRC16-XMODEM).
+function contractStrKey(hashBytes) {
+  const payload = Buffer.concat([Buffer.from([16]), hashBytes]);
+  let crc = 0;
+  for (const b of payload) {
+    crc ^= b << 8;
+    for (let i = 0; i < 8; i++) crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) : (crc << 1);
+    crc &= 0xffff;
+  }
+  const full = Buffer.concat([payload, Buffer.from([crc & 0xff, crc >> 8])]);
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let bits = 0, value = 0, out = '';
+  for (const b of full) {
+    value = (value << 8) | b; bits += 8;
+    while (bits >= 5) { out += alphabet[(value >>> (bits - 5)) & 31]; bits -= 5; }
+  }
+  if (bits > 0) out += alphabet[(value << (5 - bits)) & 31];
+  return out;
+}
 function decisionEvent(contractEventsXdr) {
   for (const group of contractEventsXdr ?? []) {
     for (const evB64 of group) {
       const r = reader(evB64);
       r.u32();                       // ext
-      if (r.u32()) r.bytes(32);      // contract id (optional hash)
+      const contractId = r.u32() ? contractStrKey(r.bytes(32)) : null;
       r.u32();                       // type
       r.u32();                       // body version
       const topics = [];
       const n = r.u32();
       for (let i = 0; i < n; i++) topics.push(scVal(r));
       const data = scVal(r);
-      if (topics[0] === 'decision') return data;
+      if (topics[0] === 'decision') return { ...data, contractId };
     }
   }
   return null;
@@ -88,7 +113,7 @@ function decisionEvent(contractEventsXdr) {
 
 console.log(`contract: ${CONTRACT}`);
 let failed = 0;
-for (const [label, hash, fn, code, paid] of TXS) {
+for (const [label, hash, fn, code, paid, amount, nonce, memo, vault] of TXS) {
   const problems = [];
   const res = await fetch(`https://horizon-testnet.stellar.org/transactions/${hash}`);
   const body = await res.json().catch(() => ({}));
@@ -114,7 +139,12 @@ for (const [label, hash, fn, code, paid] of TXS) {
       else {
         if (ev.code !== code) problems.push(`event code ${ev.code} != ${code}`);
         if (ev.paid !== paid) problems.push(`event paid ${ev.paid} != ${paid}`);
-        eventNote = ` event={code:${ev.code},paid:${ev.paid},amount:${ev.amount},nonce:${ev.nonce}}`;
+        if (ev.amount !== amount) problems.push(`event amount ${ev.amount} != ${amount}`);
+        if (ev.nonce !== nonce) problems.push(`event nonce ${ev.nonce} != ${nonce}`);
+        if (ev.memo !== memo) problems.push(`event memo ${ev.memo} != ${memo}`);
+        if (ev.vault !== vault) problems.push(`event vault ${ev.vault} != ${vault}`);
+        if (ev.contractId !== CONTRACT) problems.push(`event contract ${ev.contractId} != ${CONTRACT}`);
+        eventNote = ` event={code:${ev.code},paid:${ev.paid},amount:${ev.amount},nonce:${ev.nonce},memo:${ev.memo},vault:${ev.vault},contract:ok}`;
       }
     } else {
       eventNote = ' event=EXPIRED-RPC-RETENTION (horizon+function still checked)';
