@@ -10,7 +10,7 @@ money moves: **is this payment inside the policy the owner actually set?**
 
 ## What it does
 
-For each agent the owner sets a daily cap, a per-transaction cap, an optional
+For each agent the owner sets per-asset daily/per-transaction caps, a
 counterparty allowlist, an approval threshold, an expiry, and a pause switch —
 **per asset, fail-closed**: a policy must name at least one asset with caps
 and a non-empty counterparty allowlist — there is no any-asset or
@@ -61,9 +61,10 @@ Design choices that matter:
   cannot move vault funds outside policy. Custody tradeoff is explicit
   in `THREAT-MODEL.md`.
 - **Decision events + getters.** Every decision emits a `decision` event
-  (code, paid, amount, counterparty, asset, nonce); `get_policy`,
+  (code, paid, amount, counterparty, asset, nonce, memo, vault); `get_policy`,
   `spent_today`, `get_approval`, and `get_owner` are read-only getters.
-- **No custody, no secrets.** The guard never holds funds or keys.
+- **No secrets.** The guard never holds keys; vault mode custodies funds
+  in the contract by design, agent-balance mode does not.
 
 ## Architecture
 
