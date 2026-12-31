@@ -5,9 +5,12 @@
   "license": "MIT",
   "type": "module",
   "private": true,
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "demo": "node src/demo.js",
-    "test": "node --test"
+    "test": "node --test",
+    "verify:testnet": "node scripts/verify-testnet.js"
   }
 }
